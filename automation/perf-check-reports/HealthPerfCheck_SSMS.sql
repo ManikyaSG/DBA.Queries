@@ -1,7 +1,7 @@
 /*******************************************************************************
  File    : HealthPerfCheck_SSMS.sql   (automation/perf-check-reports)
  Purpose : Health & performance check of the current instance, plain T-SQL.
-           No settings, no thresholds, no procedures, nothing installed, no email.
+           Two settings only (below), no thresholds, no procedures, nothing installed, no email.
            Open in SSMS, Results to Grid (Ctrl+D), press F5.
            Every grid starts with a [section] column naming it.
            Values are as of now (or since SQL Server started, where noted).
