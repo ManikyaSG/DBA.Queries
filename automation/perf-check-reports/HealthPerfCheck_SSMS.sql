@@ -5,8 +5,13 @@
            Open in SSMS, Results to Grid (Ctrl+D), press F5.
            Every grid starts with a [section] column naming it.
            Values are as of now (or since SQL Server started, where noted).
+           Throughput (last section) is sampled every @SampleSec seconds for
+           @DurationMin minutes - set both at the top. Default: 30 s for 5 min.
 *******************************************************************************/
 SET NOCOUNT ON;
+
+DECLARE @SampleSec   int = 30,   -- seconds between throughput samples (last section)
+        @DurationMin int = 5;    -- minutes the throughput sampling runs (0 = one interval of @SampleSec)
 
 -- Instance
 SELECT N'Instance' AS [section],
@@ -294,25 +299,60 @@ FROM (SELECT CAST(event_data AS xml) AS x
       WHERE object_name = N'xml_deadlock_report') AS d
 ORDER BY event_time_utc DESC;
 
--- Throughput: counters sampled over 10 seconds (the only part that waits)
+-- Throughput: counters sampled every @SampleSec seconds for @DurationMin minutes (the only part that waits)
+IF @SampleSec < 1 SET @SampleSec = 1;
+DECLARE @i int = 0,
+        @n int = CASE WHEN @DurationMin * 60 / @SampleSec < 1 THEN 1 ELSE @DurationMin * 60 / @SampleSec END,
+        @delay char(8) = CONVERT(char(8), DATEADD(SECOND, @SampleSec, CAST(0 AS datetime)), 108);
+
 DROP TABLE IF EXISTS #pc;
-SELECT RTRIM(counter_name) AS counter_name, cntr_value
-INTO #pc
-FROM sys.dm_os_performance_counters
-WHERE (counter_name IN (N'Batch Requests/sec', N'SQL Compilations/sec', N'SQL Re-Compilations/sec') AND object_name LIKE N'%SQL Statistics%')
-   OR (counter_name IN (N'Lock Waits/sec', N'Lock Timeouts (timeout > 0)/sec', N'Number of Deadlocks/sec') AND object_name LIKE N'%:Locks%' AND instance_name = N'_Total')
-   OR (counter_name = N'Transactions/sec' AND object_name LIKE N'%:Databases%' AND instance_name = N'_Total');
+CREATE TABLE #pc (sample_no int NOT NULL, sample_time datetime NOT NULL, counter_name nvarchar(128) NOT NULL, cntr_value bigint NOT NULL);
 
-WAITFOR DELAY '00:00:10';
+WHILE @i <= @n
+BEGIN
+    INSERT #pc (sample_no, sample_time, counter_name, cntr_value)
+    SELECT @i, GETDATE(), RTRIM(counter_name), cntr_value
+    FROM sys.dm_os_performance_counters
+    WHERE (counter_name IN (N'Batch Requests/sec', N'SQL Compilations/sec', N'SQL Re-Compilations/sec') AND object_name LIKE N'%SQL Statistics%')
+       OR (counter_name IN (N'Lock Waits/sec', N'Lock Timeouts (timeout > 0)/sec', N'Number of Deadlocks/sec') AND object_name LIKE N'%:Locks%' AND instance_name = N'_Total')
+       OR (counter_name = N'Transactions/sec' AND object_name LIKE N'%:Databases%' AND instance_name = N'_Total');
+    IF @i < @n WAITFOR DELAY @delay;
+    SET @i += 1;
+END;
 
-SELECT N'Throughput (10 s sample)' AS [section], p.counter_name,
-       CAST((c.cntr_value - p.cntr_value) / 10.0 AS decimal(18, 1)) AS per_second
-FROM #pc AS p
-JOIN sys.dm_os_performance_counters AS c
-  ON RTRIM(c.counter_name) = p.counter_name
- AND (   (c.object_name LIKE N'%SQL Statistics%' AND p.counter_name IN (N'Batch Requests/sec', N'SQL Compilations/sec', N'SQL Re-Compilations/sec'))
-      OR (c.object_name LIKE N'%:Locks%'      AND c.instance_name = N'_Total' AND p.counter_name IN (N'Lock Waits/sec', N'Lock Timeouts (timeout > 0)/sec', N'Number of Deadlocks/sec'))
-      OR (c.object_name LIKE N'%:Databases%'  AND c.instance_name = N'_Total' AND p.counter_name = N'Transactions/sec'))
-ORDER BY p.counter_name;
+-- per interval: rate per second between two samples
+WITH r AS (
+    SELECT b.sample_no, b.sample_time, b.counter_name,
+           CAST((b.cntr_value - a.cntr_value) * 1000.0 / NULLIF(DATEDIFF(MILLISECOND, a.sample_time, b.sample_time), 0) AS decimal(18, 1)) AS per_sec
+    FROM #pc AS b
+    JOIN #pc AS a ON a.sample_no = b.sample_no - 1 AND a.counter_name = b.counter_name
+)
+SELECT N'Throughput per interval' AS [section], CONVERT(char(8), sample_time, 108) AS [time],
+       MAX(CASE WHEN counter_name = N'Batch Requests/sec'              THEN per_sec END) AS [batch req/s],
+       MAX(CASE WHEN counter_name = N'Transactions/sec'                THEN per_sec END) AS [trans/s],
+       MAX(CASE WHEN counter_name = N'SQL Compilations/sec'            THEN per_sec END) AS [compiles/s],
+       MAX(CASE WHEN counter_name = N'SQL Re-Compilations/sec'         THEN per_sec END) AS [recompiles/s],
+       MAX(CASE WHEN counter_name = N'Lock Waits/sec'                  THEN per_sec END) AS [lock waits/s],
+       MAX(CASE WHEN counter_name = N'Lock Timeouts (timeout > 0)/sec' THEN per_sec END) AS [lock timeouts/s],
+       MAX(CASE WHEN counter_name = N'Number of Deadlocks/sec'         THEN per_sec END) AS [deadlocks/s]
+FROM r
+GROUP BY sample_no, sample_time
+ORDER BY sample_no;
+
+-- whole window: average / min / max per second
+WITH r AS (
+    SELECT b.counter_name,
+           (b.cntr_value - a.cntr_value) * 1000.0 / NULLIF(DATEDIFF(MILLISECOND, a.sample_time, b.sample_time), 0) AS per_sec
+    FROM #pc AS b
+    JOIN #pc AS a ON a.sample_no = b.sample_no - 1 AND a.counter_name = b.counter_name
+)
+SELECT N'Throughput summary' AS [section], counter_name,
+       CAST(AVG(per_sec) AS decimal(18, 1)) AS avg_per_sec,
+       CAST(MIN(per_sec) AS decimal(18, 1)) AS min_per_sec,
+       CAST(MAX(per_sec) AS decimal(18, 1)) AS max_per_sec,
+       COUNT(*) AS intervals
+FROM r
+GROUP BY counter_name
+ORDER BY counter_name;
 
 DROP TABLE IF EXISTS #pc;
