@@ -1,1467 +1,318 @@
 /*******************************************************************************
  File    : HealthPerfCheck_SSMS.sql   (automation/perf-check-reports)
- Purpose : The same health & performance check as the email report, as ONE plain
-           T-SQL script for an SSMS query window. Nothing is installed or needed:
-           no DBAdmin, no procedures, no tables, no email, no job.
-           Each report section is a result grid; its first column names the section.
-           The last grid (RESULT) is the instance status: OK / WARNING / CRITICAL / SKIPPED.
-
- Run     : as sysadmin, Results to Grid (Ctrl+D), F5. Works on one instance or a
-           Registered Servers group (Multiserver Results > Merge results = False).
-           Change the settings just below. Defaults: health check + 5-minute
-           performance window (about 6-7 minutes); @NoPerf = 1 = health check only.
-
- Note    : during the performance window 'blocked process threshold' and the XE
-           session DBA_PerfCheckJob are set, and put back at the end (also on error).
-           If you cancel the query half-way, put them back with:
-             EXEC sp_configure 'blocked process threshold (s)', 0; RECONFIGURE;
-             DROP EVENT SESSION DBA_PerfCheckJob ON SERVER;
-           (use the original threshold if it was not 0)
-
- Source  : same checks and thresholds as HealthPerfCheck_AgentJob.sql PART 1.
+ Purpose : Health & performance check of the current instance, plain T-SQL.
+           No settings, no thresholds, no procedures, nothing installed, no email.
+           Open in SSMS, Results to Grid (Ctrl+D), press F5.
+           Every grid starts with a [section] column naming it.
+           Values are as of now (or since SQL Server started, where noted).
 *******************************************************************************/
 SET NOCOUNT ON;
-SET ANSI_NULLS ON;
-SET QUOTED_IDENTIFIER ON;
-
-/*=============================================================================
-  SETTINGS
-=============================================================================*/
-DECLARE @SampleSec           int           = 30,         -- seconds between samples
-        @DurationMin         int           = 5,          -- length of the performance window (minutes)
-        @NoHealth            bit           = 0,          -- 1 = performance window only
-        @NoPerf              bit           = 0,          -- 1 = health check only (seconds)
-        @PrimaryOnly         bit           = 1,          -- 1 = as in the email: skip an instance that is SECONDARY for every AG,
-                                                         --     show only the AGs / databases it is primary for; 0 = everything
-        @HideDatabase        sysname       = N'DBAdmin', -- shown in the database list only, left out of every other section
-        @IgnoreEmptyAgs      bit           = 1,          -- 1 = availability groups with no databases are left out
-        @PerfDatabases       nvarchar(max) = NULL,       -- e.g. N'MARS,CLR' for transactions/s; NULL = all databases
-        -- thresholds (same as the email)
-        @BlockedThresholdSec int           = 5,          -- 'blocked process threshold' during the window
-        @LongQuerySec        int           = 5,          -- requests running longer than this count as problem sessions
-        @TopQueries          bit           = 1,          -- top 5 queries of the window (plan cache)
-        @BigGrantMB          int           = 1024,       -- list memory grants of at least this size (waiting ones always)
-        @TempdbSessionMB     int           = 500,        -- list sessions using at least this much tempdb
-        @PleMin              int           = 300,
-        @DataReadMs          int           = 20,
-        @LogWriteMs          int           = 10,
-        @AgSendQueueMB       int           = 100;
-
-/*=============================================================================
-  CHECK - nothing to change below
-=============================================================================*/
-SET XACT_ABORT OFF;
-SET ANSI_WARNINGS ON; SET ARITHABORT ON; SET CONCAT_NULL_YIELDS_NULL ON; SET ANSI_PADDING ON; SET NUMERIC_ROUNDABORT OFF;
-
-DROP TABLE IF EXISTS #DBA_PerfCheck_State,
-                     #agdb, #agr, #bi_svc, #bk, #cluster, #db,
-                     #disk, #el, #errlog, #inst, #issues, #iv,
-                     #iv0, #pcd, #pdb, #pissues, #psum, #pwaits,
-                     #qraw, #qstart, #qtop, #qtx, #rp_ag, #rp_sdb,
-                     #rp_sls, #s_ag, #s_blk, #s_grant, #s_head, #s_io,
-                     #s_lsn, #s_pc, #s_prob, #s_sess, #s_tdb, #s_tdbs,
-                     #s_time, #s_waits, #svc, #svcstate, #vitals, #x_blocked,
-                     #x_dl, #x_dlproc, #xe;
-CREATE TABLE #DBA_PerfCheck_State (id int NOT NULL PRIMARY KEY, orig_threshold int NOT NULL,
-                                   changed_at datetime NOT NULL DEFAULT (GETDATE()), changed_by sysname NOT NULL DEFAULT (SUSER_SNAME()));
-
-DECLARE @p_runStart datetime = GETDATE(), @p_err nvarchar(4000) = NULL, @p_notes nvarchar(max) = N'',
-        @p_hCrit int = 0, @p_hWarn int = 0, @p_pCrit int = 0, @p_pWarn int = 0, @p_intervals int = 0;
-
-IF @SampleSec < 5 SET @SampleSec = 5;
-
--- AG roles of this instance at the start (distributed AGs ignored)
-DECLARE @rp_vm sysname = CAST(SERVERPROPERTY('ComputerNamePhysicalNetBIOS') AS sysname), @rp_roles nvarchar(2000), @rp_include bit, @rp_run int = NULL;
-IF OBJECT_ID('tempdb..#rp_ag')  IS NOT NULL DROP TABLE #rp_ag;
-IF OBJECT_ID('tempdb..#rp_sdb') IS NOT NULL DROP TABLE #rp_sdb;
-IF OBJECT_ID('tempdb..#rp_sls') IS NOT NULL DROP TABLE #rp_sls;
-CREATE TABLE #rp_ag  (ag_name sysname, role_desc nvarchar(60));
-CREATE TABLE #rp_sdb (db sysname);        -- databases of AGs where this instance is SECONDARY
-CREATE TABLE #rp_sls (listener sysname);  -- their listeners
-IF CAST(ISNULL(SERVERPROPERTY('IsHadrEnabled'), 0) AS int) = 1
-BEGIN
-    INSERT #rp_ag SELECT ag.name, ISNULL(ars.role_desc, N'UNKNOWN')
-    FROM sys.availability_groups AS ag
-    LEFT JOIN sys.dm_hadr_availability_replica_states AS ars ON ars.group_id = ag.group_id AND ars.is_local = 1
-    WHERE ag.is_distributed = 0
-      AND (@IgnoreEmptyAgs = 0 OR EXISTS (SELECT 1 FROM sys.availability_databases_cluster AS adc WHERE adc.group_id = ag.group_id));
-    INSERT #rp_sdb SELECT adc.database_name FROM sys.availability_databases_cluster AS adc
-    JOIN sys.availability_groups AS ag ON ag.group_id = adc.group_id JOIN #rp_ag AS r ON r.ag_name = ag.name AND r.role_desc = N'SECONDARY';
-    INSERT #rp_sls SELECT l.dns_name FROM sys.availability_group_listeners AS l
-    JOIN sys.availability_groups AS ag ON ag.group_id = l.group_id JOIN #rp_ag AS r ON r.ag_name = ag.name AND r.role_desc = N'SECONDARY';
-END;
-SET @rp_include = CASE WHEN NOT EXISTS (SELECT 1 FROM #rp_ag) OR EXISTS (SELECT 1 FROM #rp_ag WHERE role_desc <> N'SECONDARY') THEN 1 ELSE 0 END;
-SET @rp_roles = ISNULL(STUFF((SELECT N'; ' + r.role_desc + N': '
-                                   + STUFF((SELECT N', ' + a.ag_name FROM #rp_ag AS a WHERE a.role_desc = r.role_desc ORDER BY a.ag_name FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)'), 1, 2, N'')
-                              FROM (SELECT DISTINCT role_desc FROM #rp_ag) AS r ORDER BY r.role_desc FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)'), 1, 2, N''), N'no availability group');
-IF @PrimaryOnly = 0 BEGIN DELETE #rp_sdb; DELETE #rp_sls; END;   -- no filtering
-
-IF @PrimaryOnly = 1 AND @rp_include = 0
-BEGIN
-    PRINT N'Skipped: ' + @@SERVERNAME + N' is SECONDARY for every availability group (' + @rp_roles + N'). The primary replica reports them.';
-    SELECT N'RESULT' AS [section], @@SERVERNAME AS instance, 'SKIPPED' AS status, N'SECONDARY for every availability group - the primary replica reports them' AS outcome, @rp_roles AS availability_groups;
-    RETURN;
-END;
-
-BEGIN TRY
-
-/*#############################################################################
-  HEALTH CHECK
-#############################################################################*/
-IF @NoHealth = 0
-BEGIN
-    SET NOCOUNT ON;
-    SET QUOTED_IDENTIFIER ON; SET ANSI_NULLS ON; SET ANSI_PADDING ON; SET ANSI_WARNINGS ON;
-    SET ARITHABORT ON; SET CONCAT_NULL_YIELDS_NULL ON; SET NUMERIC_ROUNDABORT OFF;
-
-    /*=============================================================================
-      THRESHOLDS (used for the "issues" section; same meaning as in script 44)
-    =============================================================================*/
-    DECLARE @LogBackupMaxMin    int = 60,
-            @FullBackupMaxDays  int = 7,
-            @DiffBackupMaxHours int = 26,
-            @DiskWarnPct        int = 15,
-            @DiskCritPct        int = 10,
-            @LogUsedWarnPct     int = 80,
-            @FileFreeWarnPct    int = 10,
-            @JobFailHours       int = 24,
-            @ErrorLogHours      int = 24,
-            @CertWarnDays       int = 30,
-            @OpenTranWarnMin    int = 30,
-            @BlockingWarnSec    int = 60;
-
-    /*=============================================================================
-      INTERNALS
-    =============================================================================*/
-    DECLARE @now datetime = GETDATE(),
-            @is_mi bit = CASE WHEN CAST(SERVERPROPERTY('EngineEdition') AS int) = 8 THEN 1 ELSE 0 END,
-            @sql nvarchar(max), @dbn sysname;
-
-    IF OBJECT_ID('tempdb..#issues')  IS NOT NULL DROP TABLE #issues;
-    IF OBJECT_ID('tempdb..#inst')    IS NOT NULL DROP TABLE #inst;
-    IF OBJECT_ID('tempdb..#svc')     IS NOT NULL DROP TABLE #svc;
-    IF OBJECT_ID('tempdb..#vitals')  IS NOT NULL DROP TABLE #vitals;
-    IF OBJECT_ID('tempdb..#db')      IS NOT NULL DROP TABLE #db;
-    IF OBJECT_ID('tempdb..#agr')     IS NOT NULL DROP TABLE #agr;
-    IF OBJECT_ID('tempdb..#agdb')    IS NOT NULL DROP TABLE #agdb;
-    IF OBJECT_ID('tempdb..#cluster') IS NOT NULL DROP TABLE #cluster;
-    IF OBJECT_ID('tempdb..#disk')    IS NOT NULL DROP TABLE #disk;
-    IF OBJECT_ID('tempdb..#errlog')  IS NOT NULL DROP TABLE #errlog;
-    IF OBJECT_ID('tempdb..#el')      IS NOT NULL DROP TABLE #el;
-
-    CREATE TABLE #issues (severity varchar(10), area varchar(40), item nvarchar(300), detail nvarchar(2000));
-    CREATE TABLE #inst   (seq int IDENTITY, property nvarchar(100), value nvarchar(4000));
-    CREATE TABLE #svc    (servicename nvarchar(256), status_desc nvarchar(60), startup_type_desc nvarchar(60),
-                          service_account nvarchar(256), last_startup_time datetimeoffset NULL, ifi nvarchar(1) NULL);
-    CREATE TABLE #vitals (seq int IDENTITY, metric nvarchar(100), value nvarchar(400), status varchar(10));
-    CREATE TABLE #disk   (volume nvarchar(256), label nvarchar(256), total_gb decimal(18,1), free_gb decimal(18,1), free_pct decimal(5,1), status varchar(10));
-    CREATE TABLE #el     (LogDate datetime, ProcessInfo nvarchar(50), [Text] nvarchar(max));
-
-    /*=============================================================================
-      2. SERVICES (not available on MI)
-    =============================================================================*/
-    IF @is_mi = 0
-    BEGIN
-        INSERT #svc EXEC (N'SELECT servicename, status_desc, startup_type_desc, service_account, last_startup_time, instant_file_initialization_enabled FROM sys.dm_server_services;');
-        INSERT #issues SELECT 'CRITICAL', 'Service', servicename, 'Status: ' + status_desc
-        FROM #svc WHERE status_desc <> N'Running' AND startup_type_desc = N'Automatic';
-    END;
-
-    /*=============================================================================
-      3. VITALS (CPU, memory, blocking, transactions, tempdb, errors)
-    =============================================================================*/
-    DECLARE @ticks bigint = (SELECT ms_ticks FROM sys.dm_os_sys_info),
-            @cpu_avg int, @cpu_max int, @ple bigint, @grants bigint, @blocked int, @blocked_max_s int,
-            @oldest_tran_min int, @tempdb_free_pct decimal(5,1), @users int;
-
-    SELECT @cpu_avg = AVG(cpu), @cpu_max = MAX(cpu)
-    FROM (SELECT TOP (30) 100 - x.r.value('(Record/SchedulerMonitorEvent/SystemHealth/SystemIdle)[1]', 'int') AS cpu
-          FROM sys.dm_os_ring_buffers rb CROSS APPLY (SELECT CAST(rb.record AS xml)) x(r)
-          WHERE rb.ring_buffer_type = N'RING_BUFFER_SCHEDULER_MONITOR' AND rb.record LIKE N'%<SystemHealth>%'
-          ORDER BY rb.[timestamp] DESC) AS c;
-    SELECT @ple    = MIN(cntr_value) FROM sys.dm_os_performance_counters WHERE counter_name = N'Page life expectancy' AND object_name LIKE N'%Buffer Manager%';
-    SELECT @grants = cntr_value      FROM sys.dm_os_performance_counters WHERE counter_name = N'Memory Grants Pending';
-    SELECT @blocked = COUNT(*), @blocked_max_s = MAX(wait_time) / 1000 FROM sys.dm_exec_requests WHERE blocking_session_id > 0;
-    SELECT @oldest_tran_min = MAX(DATEDIFF(MINUTE, at.transaction_begin_time, @now))
-    FROM sys.dm_tran_active_transactions at JOIN sys.dm_tran_session_transactions st ON st.transaction_id = at.transaction_id
-    JOIN sys.dm_exec_sessions s ON s.session_id = st.session_id WHERE s.is_user_process = 1;
-    SELECT @tempdb_free_pct = CAST(100.0 * SUM(unallocated_extent_page_count) / NULLIF(SUM(total_page_count), 0) AS decimal(5,1)) FROM tempdb.sys.dm_db_file_space_usage;
-    SELECT @users = COUNT(*) FROM sys.dm_exec_sessions WHERE is_user_process = 1;
-
-    INSERT #vitals (metric, value, status) VALUES
-     (N'CPU last 30 min (avg / max %)', CAST(ISNULL(@cpu_avg, 0) AS nvarchar(10)) + N' / ' + CAST(ISNULL(@cpu_max, 0) AS nvarchar(10)),
-         CASE WHEN @cpu_avg >= 90 THEN 'CRITICAL' WHEN @cpu_avg >= 75 OR @cpu_max >= 95 THEN 'WARNING' ELSE 'OK' END),
-     (N'Page life expectancy (s, lowest NUMA node)', CAST(@ple AS nvarchar(20)), CASE WHEN @ple < 300 THEN 'WARNING' ELSE 'OK' END),
-     (N'Memory grants pending', CAST(@grants AS nvarchar(20)), CASE WHEN @grants > 0 THEN 'WARNING' ELSE 'OK' END),
-     (N'Blocked requests now (longest wait s)', CAST(@blocked AS nvarchar(10)) + N' (' + CAST(ISNULL(@blocked_max_s, 0) AS nvarchar(10)) + N')',
-         CASE WHEN @blocked_max_s >= @BlockingWarnSec * 5 THEN 'CRITICAL' WHEN @blocked_max_s >= @BlockingWarnSec THEN 'WARNING' ELSE 'OK' END),
-     (N'Oldest open user transaction (min)', CAST(ISNULL(@oldest_tran_min, 0) AS nvarchar(10)), CASE WHEN @oldest_tran_min >= @OpenTranWarnMin THEN 'WARNING' ELSE 'OK' END),
-     (N'tempdb free %', CAST(@tempdb_free_pct AS nvarchar(10)), CASE WHEN @tempdb_free_pct < 10 THEN 'CRITICAL' WHEN @tempdb_free_pct < 20 THEN 'WARNING' ELSE 'OK' END),
-     (N'User sessions', CAST(@users AS nvarchar(10)), 'OK');
-
-    INSERT #issues SELECT status, 'Vitals', metric, value FROM #vitals WHERE status <> 'OK';
-
-    /*=============================================================================
-      4. DATABASES + BACKUPS + LOG USE + AG ROLE
-    =============================================================================*/
-    -- Last full / diff / log backup per database (msdb read access needed; without it backups are not judged)
-    IF OBJECT_ID('tempdb..#bk') IS NOT NULL DROP TABLE #bk;
-    CREATE TABLE #bk (database_name sysname, type char(1), backup_finish_date datetime, physical_device_name nvarchar(260));
-    DECLARE @bkOk bit = 1;
-    BEGIN TRY
-        INSERT #bk (database_name, type, backup_finish_date, physical_device_name)
-        SELECT database_name, type, backup_finish_date, physical_device_name
-        FROM (SELECT b.database_name, b.type, b.backup_finish_date, m.physical_device_name,
-                     ROW_NUMBER() OVER (PARTITION BY b.database_name, b.type ORDER BY b.backup_finish_date DESC) AS rn
-              FROM msdb.dbo.backupset AS b
-              JOIN msdb.dbo.backupmediafamily AS m ON m.media_set_id = b.media_set_id
-              WHERE b.backup_finish_date >= DATEADD(DAY, -60, GETDATE())      -- recent history only (fast on big msdb)
-                AND (b.type IN ('I', 'L') OR (b.type = 'D' AND b.is_copy_only = 0))) AS x
-        WHERE rn = 1;
-    END TRY
-    BEGIN CATCH
-        SET @bkOk = 0;
-        INSERT #issues SELECT 'WARNING', 'Backup', N'not checked', N'No permission to read backup history in msdb (' + ERROR_MESSAGE() + N') - backups not judged';
-    END CATCH;
-
-    SELECT d.database_id, d.name, d.state_desc, d.user_access_desc, d.recovery_model_desc, d.compatibility_level,
-           SUSER_SNAME(d.owner_sid) AS owner_name, d.is_read_only, d.log_reuse_wait_desc,
-           CAST(sz.size_mb AS decimal(18,0)) AS size_mb,
-           CAST(ls.active_log_size_mb * 100.0 / NULLIF(ls.total_log_size_mb, 0) AS decimal(5,1)) AS log_used_pct,
-           ag.name AS ag_name,
-           CASE WHEN drs.is_primary_replica = 1 THEN N'PRIMARY' WHEN drs.database_id IS NOT NULL THEN N'SECONDARY' ELSE N'' END AS ag_role,
-           drs.synchronization_state_desc AS ag_sync_state,
-           CASE WHEN @bkOk = 0 THEN 0 WHEN d.replica_id IS NULL THEN 1 ELSE sys.fn_hadr_backup_is_preferred_replica(d.name) END AS backup_preferred_here,
-           bf.backup_finish_date AS last_full, bf.physical_device_name AS last_full_path,
-           bd.backup_finish_date AS last_diff,
-           bl.backup_finish_date AS last_log,  bl.physical_device_name AS last_log_path,
-           CAST('OK' AS varchar(10)) AS status, CAST(N'' AS nvarchar(1000)) AS notes
-    INTO #db
-    FROM sys.databases AS d
-    OUTER APPLY (SELECT SUM(CAST(size AS bigint)) * 8 / 1024.0 AS size_mb FROM sys.master_files mf WHERE mf.database_id = d.database_id) AS sz
-    OUTER APPLY (SELECT TOP (1) l.active_log_size_mb, l.total_log_size_mb FROM sys.dm_db_log_stats(d.database_id) l WHERE d.state_desc = N'ONLINE') AS ls
-    LEFT JOIN sys.availability_databases_cluster AS adc ON adc.database_name = d.name
-    LEFT JOIN sys.availability_groups AS ag ON ag.group_id = adc.group_id
-    LEFT JOIN sys.dm_hadr_database_replica_states AS drs ON drs.database_id = d.database_id AND drs.is_local = 1
-    LEFT JOIN #bk AS bf ON bf.database_name = d.name AND bf.type = 'D'
-    LEFT JOIN #bk AS bd ON bd.database_name = d.name AND bd.type = 'I'
-    LEFT JOIN #bk AS bl ON bl.database_name = d.name AND bl.type = 'L'
-    WHERE d.source_database_id IS NULL;      -- skip DB snapshots
-    DELETE #db WHERE name IN (SELECT db FROM #rp_sdb);   -- @PrimaryOnly: databases of AGs where this instance is SECONDARY
-
-    -- Evaluate each database
-    UPDATE #db SET
-        status = CASE
-            WHEN state_desc NOT IN (N'ONLINE', N'RESTORING') THEN 'CRITICAL'
-            WHEN name <> N'tempdb' AND state_desc = N'ONLINE' AND backup_preferred_here = 1 AND (
-                    last_full IS NULL
-                 OR (last_full < DATEADD(DAY, -@FullBackupMaxDays, @now) AND ISNULL(last_diff, '19000101') < DATEADD(HOUR, -@DiffBackupMaxHours, @now))
-                 OR (recovery_model_desc <> N'SIMPLE' AND database_id > 4 AND ISNULL(last_log, '19000101') < DATEADD(MINUTE, -@LogBackupMaxMin, @now)))
-                 THEN 'CRITICAL'
-            WHEN log_used_pct >= @LogUsedWarnPct THEN 'WARNING'
-            WHEN user_access_desc <> N'MULTI_USER' THEN 'WARNING'
-            ELSE 'OK' END,
-        notes = LTRIM(
-              CASE WHEN state_desc NOT IN (N'ONLINE', N'RESTORING') THEN N'State ' + state_desc + N'. ' ELSE N'' END
-            + CASE WHEN name <> N'tempdb' AND state_desc = N'ONLINE' AND backup_preferred_here = 1 AND last_full IS NULL THEN N'No full backup. ' ELSE N'' END
-            + CASE WHEN name <> N'tempdb' AND state_desc = N'ONLINE' AND backup_preferred_here = 1 AND last_full < DATEADD(DAY, -@FullBackupMaxDays, @now)
-                        AND ISNULL(last_diff, '19000101') < DATEADD(HOUR, -@DiffBackupMaxHours, @now) THEN N'Full/diff backup too old. ' ELSE N'' END
-            + CASE WHEN state_desc = N'ONLINE' AND backup_preferred_here = 1 AND recovery_model_desc <> N'SIMPLE' AND database_id > 4
-                        AND ISNULL(last_log, '19000101') < DATEADD(MINUTE, -@LogBackupMaxMin, @now) THEN N'Log backup older than ' + CAST(@LogBackupMaxMin AS nvarchar(10)) + N' min. ' ELSE N'' END
-            + CASE WHEN backup_preferred_here = 0 AND @bkOk = 1 THEN N'Backups run on another AG replica. ' ELSE N'' END
-            + CASE WHEN log_used_pct >= @LogUsedWarnPct THEN N'Log ' + CAST(log_used_pct AS nvarchar(10)) + N'% used (' + log_reuse_wait_desc + N'). ' ELSE N'' END
-            + CASE WHEN user_access_desc <> N'MULTI_USER' THEN user_access_desc + N'. ' ELSE N'' END);
-
-    UPDATE #db SET status = 'OK', notes = N'' WHERE name = @HideDatabase;   -- listed, never flagged
-    INSERT #issues SELECT status, 'Database', name, notes FROM #db WHERE status <> 'OK';
-
-    /*=============================================================================
-      5. ALWAYS ON: AGs, REPLICAS (NODES), ROLES, LISTENERS, DB SYNC
-    =============================================================================*/
-    SELECT ag.name AS ag_name, ags.primary_replica, ar.replica_server_name AS replica_node,
-           ars.role_desc, ar.availability_mode_desc, ar.failover_mode_desc,
-           ars.connected_state_desc, ars.synchronization_health_desc, ars.operational_state_desc,
-           ar.secondary_role_allow_connections_desc, ar.endpoint_url, ar.backup_priority,
-           STUFF((SELECT N', ' + l.dns_name + N':' + CAST(l.port AS nvarchar(10))
-                  FROM sys.availability_group_listeners l WHERE l.group_id = ag.group_id
-                  FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)'), 1, 2, N'') AS listeners,
-           ars.last_connect_error_description,
-           CAST(CASE WHEN ars.connected_state_desc = 'CONNECTED' AND ars.synchronization_health_desc = 'HEALTHY' THEN 'OK'
-                     WHEN ars.role_desc IS NULL THEN 'WARNING' ELSE 'CRITICAL' END AS varchar(10)) AS status
-    INTO #agr
-    FROM sys.availability_groups AS ag
-    JOIN sys.dm_hadr_availability_group_states AS ags ON ags.group_id = ag.group_id
-    JOIN sys.availability_replicas AS ar ON ar.group_id = ag.group_id
-    LEFT JOIN sys.dm_hadr_availability_replica_states AS ars ON ars.replica_id = ar.replica_id
-    WHERE @IgnoreEmptyAgs = 0 OR EXISTS (SELECT 1 FROM sys.availability_databases_cluster AS adc WHERE adc.group_id = ag.group_id);   -- no databases = nothing to report
-    IF @PrimaryOnly = 1 DELETE #agr WHERE ag_name IN (SELECT ag_name FROM #rp_ag WHERE role_desc = N'SECONDARY');
-
-    INSERT #issues SELECT status, 'AlwaysOn replica', ag_name + N' / ' + replica_node,
-           ISNULL(role_desc, N'state not visible from this replica') + N', ' + ISNULL(connected_state_desc, N'?') + N', ' + ISNULL(synchronization_health_desc, N'?')
-           + ISNULL(N', ' + last_connect_error_description, N'')
-    FROM #agr WHERE status <> 'OK';
-
-    SELECT ag.name AS ag_name, DB_NAME(drs.database_id) AS database_name, ar.replica_server_name AS replica_node,
-           CASE WHEN drs.is_primary_replica = 1 THEN N'PRIMARY' ELSE N'SECONDARY' END AS role,
-           drs.synchronization_state_desc, drs.synchronization_health_desc, drs.is_suspended, drs.suspend_reason_desc,
-           drs.log_send_queue_size AS send_queue_kb, drs.redo_queue_size AS redo_queue_kb,
-           drs.secondary_lag_seconds, drs.last_commit_time,
-           CAST(CASE WHEN drs.synchronization_health_desc = 'HEALTHY' AND drs.is_suspended = 0 THEN 'OK' ELSE 'CRITICAL' END AS varchar(10)) AS status
-    INTO #agdb
-    FROM sys.dm_hadr_database_replica_states AS drs
-    JOIN sys.availability_replicas AS ar ON ar.replica_id = drs.replica_id
-    JOIN sys.availability_groups AS ag ON ag.group_id = drs.group_id;
-    IF @PrimaryOnly = 1 DELETE #agdb WHERE ag_name IN (SELECT ag_name FROM #rp_ag WHERE role_desc = N'SECONDARY');
-
-    INSERT #issues SELECT status, 'AlwaysOn database', ag_name + N' / ' + database_name + N' @ ' + replica_node,
-           synchronization_state_desc + CASE WHEN is_suspended = 1 THEN N' SUSPENDED (' + ISNULL(suspend_reason_desc, N'') + N')' ELSE N'' END
-           + N', send queue ' + CAST(ISNULL(send_queue_kb, 0) AS nvarchar(20)) + N' KB, redo queue ' + CAST(ISNULL(redo_queue_kb, 0) AS nvarchar(20)) + N' KB'
-    FROM #agdb WHERE status <> 'OK';
-
-    -- Cluster (AG on WSFC / FCI)
-    SELECT c.cluster_name, c.quorum_type_desc, c.quorum_state_desc, m.member_name, m.member_type_desc, m.member_state_desc, m.number_of_quorum_votes,
-           CAST(CASE WHEN m.member_state_desc = 'UP' AND c.quorum_state_desc = 'NORMAL_QUORUM' THEN 'OK' ELSE 'CRITICAL' END AS varchar(10)) AS status
-    INTO #cluster
-    FROM sys.dm_hadr_cluster AS c CROSS JOIN sys.dm_hadr_cluster_members AS m;
-
-    INSERT #issues SELECT status, 'Cluster', member_name, member_type_desc + N' ' + member_state_desc + N', quorum ' + quorum_state_desc
-    FROM #cluster WHERE status <> 'OK';
-
-    /*=============================================================================
-      6. DISK SPACE (not available on MI)
-    =============================================================================*/
-    IF @is_mi = 0
-    BEGIN
-        INSERT #disk (volume, label, total_gb, free_gb, free_pct)
-        EXEC (N'SELECT DISTINCT vs.volume_mount_point, vs.logical_volume_name,
-                       CAST(vs.total_bytes / 1073741824.0 AS decimal(18,1)), CAST(vs.available_bytes / 1073741824.0 AS decimal(18,1)),
-                       CAST(100.0 * vs.available_bytes / vs.total_bytes AS decimal(5,1))
-                FROM sys.master_files mf CROSS APPLY sys.dm_os_volume_stats(mf.database_id, mf.file_id) vs;');
-        UPDATE #disk SET status = CASE WHEN free_pct < @DiskCritPct THEN 'CRITICAL' WHEN free_pct < @DiskWarnPct THEN 'WARNING' ELSE 'OK' END;
-        INSERT #issues SELECT status, 'Disk', volume, CAST(free_gb AS nvarchar(20)) + N' GB free of ' + CAST(total_gb AS nvarchar(20)) + N' GB (' + CAST(free_pct AS nvarchar(10)) + N'%)'
-        FROM #disk WHERE status <> 'OK';
-    END;
-
-    /*=============================================================================
-      9. ERROR LOG: SEVERITY >= 17, CORRUPTION, I/O STALLS (current log)
-    =============================================================================*/
-    BEGIN TRY
-        INSERT #el EXEC sys.xp_readerrorlog 0, 1, N'Severity:';
-        INSERT #el EXEC sys.xp_readerrorlog 0, 1, N'I/O requests taking longer than';
-        INSERT #el EXEC sys.xp_readerrorlog 0, 1, N'stack dump';
-    END TRY
-    BEGIN CATCH
-        INSERT #issues SELECT 'WARNING', 'Error log', N'not read', N'No permission to read the error log (' + ERROR_MESSAGE() + N') - needs sysadmin or EXECUTE on xp_readerrorlog';
-    END CATCH;
-
-    SELECT DISTINCT e.LogDate, e.ProcessInfo, LEFT(e.[Text], 1000) AS message
-    INTO #errlog
-    FROM #el AS e
-    WHERE e.LogDate >= DATEADD(HOUR, -@ErrorLogHours, @now)
-      AND (   e.[Text] LIKE N'I/O requests taking longer than%' OR e.[Text] LIKE N'%stack dump%'
-           OR TRY_CAST(SUBSTRING(e.[Text], CHARINDEX('Severity:', e.[Text]) + 10, 2) AS int) >= 17);
-
-    INSERT #issues SELECT 'CRITICAL', 'Error log', N'Severe errors (' + CAST(@ErrorLogHours AS nvarchar(5)) + N'h)',
-           CAST(COUNT(*) AS nvarchar(10)) + N' entries, latest: ' + MAX(CONVERT(nvarchar(20), LogDate, 120))
-    FROM #errlog HAVING COUNT(*) > 0;
-
-    /*=============================================================================
-      10. CERTIFICATES (TDE / backup encryption / endpoints)
-    =============================================================================*/
-    INSERT #issues
-    SELECT 'WARNING', 'Certificate', c.name,
-           N'Expires ' + CONVERT(nvarchar(10), c.expiry_date, 120)
-         + CASE WHEN c.pvt_key_last_backup_date IS NULL AND EXISTS (SELECT 1 FROM sys.dm_database_encryption_keys k WHERE k.encryptor_thumbprint = c.thumbprint)
-                THEN N' - TDE certificate private key NEVER backed up' ELSE N'' END
-    FROM master.sys.certificates AS c
-    WHERE c.name NOT LIKE N'##%'
-      AND (c.expiry_date < DATEADD(DAY, @CertWarnDays, @now)
-           OR (c.pvt_key_last_backup_date IS NULL AND EXISTS (SELECT 1 FROM sys.dm_database_encryption_keys k WHERE k.encryptor_thumbprint = c.thumbprint)));
-
-    /*=============================================================================
-      SSIS / SSRS / SSAS SERVICES ON THIS SERVER (xp_servicecontrol - sysadmin only)
-    =============================================================================*/
-    IF OBJECT_ID('tempdb..#bi_svc') IS NOT NULL DROP TABLE #bi_svc;
-    CREATE TABLE #bi_svc (service nvarchar(128), state nvarchar(60), status varchar(10));
-    IF OBJECT_ID('tempdb..#svcstate') IS NOT NULL DROP TABLE #svcstate;
-    CREATE TABLE #svcstate (state nvarchar(200));
-    IF @is_mi = 0 AND IS_SRVROLEMEMBER(N'sysadmin') = 1
-    BEGIN
-        DECLARE @inst sysname = CAST(SERVERPROPERTY('InstanceName') AS sysname), @svcName nvarchar(128), @svcLabel nvarchar(128);
-        DECLARE bisvc CURSOR LOCAL FAST_FORWARD FOR
-            SELECT n, l FROM (VALUES
-                (N'MsDtsServer130', N'SSIS 2016 (MsDtsServer130)'), (N'MsDtsServer140', N'SSIS 2017 (MsDtsServer140)'),
-                (N'MsDtsServer150', N'SSIS 2019 (MsDtsServer150)'), (N'MsDtsServer160', N'SSIS 2022 (MsDtsServer160)'),
-                (N'MsDtsServer170', N'SSIS 2025 (MsDtsServer170)'),
-                (N'SQLServerReportingServices', N'SSRS (SQLServerReportingServices)'), (N'PowerBIReportServer', N'Power BI Report Server'),
-                (CASE WHEN @inst IS NULL THEN N'ReportServer' ELSE N'ReportServer$' + @inst END, N'SSRS 2016 (ReportServer)'),
-                (CASE WHEN @inst IS NULL THEN N'MSSQLServerOLAPService' ELSE N'MSOLAP$' + @inst END, N'SSAS (' + ISNULL(@inst, N'default') + N')')
-            ) AS s(n, l);
-        OPEN bisvc;
-        FETCH NEXT FROM bisvc INTO @svcName, @svcLabel;
-        WHILE @@FETCH_STATUS = 0
-        BEGIN
-            TRUNCATE TABLE #svcstate;
-            BEGIN TRY
-                INSERT #svcstate EXEC master.dbo.xp_servicecontrol N'QUERYSTATE', @svcName;
-                INSERT #bi_svc (service, state, status)
-                SELECT @svcLabel, REPLACE(state, N'.', N''), CASE WHEN state LIKE N'Running%' THEN 'OK' ELSE 'WARNING' END
-                FROM #svcstate WHERE state IS NOT NULL AND state NOT LIKE N'%error%' AND state NOT LIKE N'%does not exist%';
-            END TRY
-            BEGIN CATCH
-            END CATCH;   -- service not installed
-            FETCH NEXT FROM bisvc INTO @svcName, @svcLabel;
-        END;
-        CLOSE bisvc; DEALLOCATE bisvc;
-        INSERT #issues SELECT 'WARNING', 'BI services', service, N'Service is ' + state FROM #bi_svc WHERE status <> 'OK';
-    END;
-    
-
-    -- ---- health report ----
-    SELECT @p_hCrit = SUM(CASE WHEN severity = 'CRITICAL' THEN 1 ELSE 0 END), @p_hWarn = SUM(CASE WHEN severity = 'WARNING' THEN 1 ELSE 0 END) FROM #issues;
-    SET @p_hCrit = ISNULL(@p_hCrit, 0); SET @p_hWarn = ISNULL(@p_hWarn, 0);
-    -- Health - needs attention
-    IF OBJECT_ID(N'tempdb..#issues') IS NULL
-         SELECT N'Health - needs attention' AS [section], N'Not collected' AS [result];
-    ELSE IF NOT EXISTS (SELECT severity, area, item, ISNULL(detail, N'') AS detail FROM #issues)
-         SELECT N'Health - needs attention' AS [section], N'None' AS [result];
-    ELSE SELECT N'Health - needs attention' AS [section], severity, area, item, ISNULL(detail, N'') AS detail FROM #issues
-         ORDER BY CASE severity WHEN 'CRITICAL' THEN 0 ELSE 1 END, area, item;
-    -- Instance
-    IF NOT EXISTS (SELECT v.property, v.value
-                       FROM sys.dm_os_sys_info AS i
-                       CROSS APPLY (VALUES
-                           (1,  N'Server name',            CAST(@@SERVERNAME AS nvarchar(4000))),
-                           (2,  N'Machine / active node',  CAST(SERVERPROPERTY('ComputerNamePhysicalNetBIOS') AS nvarchar(4000))),
-                           (3,  N'Edition',                CAST(SERVERPROPERTY('Edition') AS nvarchar(4000))),
-                           (4,  N'Build',                  CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(4000))),
-                           (5,  N'Product level',          CAST(SERVERPROPERTY('ProductLevel') AS nvarchar(4000))),
-                           (6,  N'Cumulative update',      CAST(SERVERPROPERTY('ProductUpdateLevel') AS nvarchar(4000))),
-                           (7,  N'KB',                     CAST(SERVERPROPERTY('ProductUpdateReference') AS nvarchar(4000))),
-                           (8,  N'Collation',              CAST(SERVERPROPERTY('Collation') AS nvarchar(4000))),
-                           (9,  N'Failover cluster (FCI)', CAST(SERVERPROPERTY('IsClustered') AS nvarchar(4000))),
-                           (10, N'Always On enabled',      CAST(SERVERPROPERTY('IsHadrEnabled') AS nvarchar(4000))),
-                           (11, N'SQL started',            CONVERT(nvarchar(19), i.sqlserver_start_time, 120)),
-                           (12, N'SQL Server uptime',      CAST(DATEDIFF(SECOND, i.sqlserver_start_time, GETDATE()) / 86400 AS nvarchar(10)) + N'd '
-                                                           + RIGHT(N'0' + CAST(DATEDIFF(SECOND, i.sqlserver_start_time, GETDATE()) % 86400 / 3600 AS nvarchar(2)), 2) + N'h '
-                                                           + RIGHT(N'0' + CAST(DATEDIFF(SECOND, i.sqlserver_start_time, GETDATE()) % 3600 / 60 AS nvarchar(2)), 2) + N'm'),
-                           (13, N'Windows started',        CONVERT(nvarchar(16), DATEADD(SECOND, -CAST(i.ms_ticks / 1000 AS int), GETDATE()), 120)),
-                           (14, N'Windows uptime',         CAST(i.ms_ticks / 1000 / 86400 AS nvarchar(10)) + N'd '
-                                                           + RIGHT(N'0' + CAST(i.ms_ticks / 1000 % 86400 / 3600 AS nvarchar(2)), 2) + N'h '
-                                                           + RIGHT(N'0' + CAST(i.ms_ticks / 1000 % 3600 / 60 AS nvarchar(2)), 2) + N'm'),
-                           (15, N'Logical CPUs',           CAST(i.cpu_count AS nvarchar(20))),
-                           (16, N'Schedulers',             CAST(i.scheduler_count AS nvarchar(20))),
-                           (17, N'Physical memory (MB)',   CAST(i.physical_memory_kb / 1024 AS nvarchar(20))),
-                           (18, N'Memory model',           CAST(i.sql_memory_model_desc AS nvarchar(4000)))
-                       ) AS v(seq, property, value))
-         SELECT N'Instance' AS [section], N'None' AS [result];
-    ELSE SELECT N'Instance' AS [section], v.property, v.value
-         FROM sys.dm_os_sys_info AS i
-         CROSS APPLY (VALUES
-             (1,  N'Server name',            CAST(@@SERVERNAME AS nvarchar(4000))),
-             (2,  N'Machine / active node',  CAST(SERVERPROPERTY('ComputerNamePhysicalNetBIOS') AS nvarchar(4000))),
-             (3,  N'Edition',                CAST(SERVERPROPERTY('Edition') AS nvarchar(4000))),
-             (4,  N'Build',                  CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(4000))),
-             (5,  N'Product level',          CAST(SERVERPROPERTY('ProductLevel') AS nvarchar(4000))),
-             (6,  N'Cumulative update',      CAST(SERVERPROPERTY('ProductUpdateLevel') AS nvarchar(4000))),
-             (7,  N'KB',                     CAST(SERVERPROPERTY('ProductUpdateReference') AS nvarchar(4000))),
-             (8,  N'Collation',              CAST(SERVERPROPERTY('Collation') AS nvarchar(4000))),
-             (9,  N'Failover cluster (FCI)', CAST(SERVERPROPERTY('IsClustered') AS nvarchar(4000))),
-             (10, N'Always On enabled',      CAST(SERVERPROPERTY('IsHadrEnabled') AS nvarchar(4000))),
-             (11, N'SQL started',            CONVERT(nvarchar(19), i.sqlserver_start_time, 120)),
-             (12, N'SQL Server uptime',      CAST(DATEDIFF(SECOND, i.sqlserver_start_time, GETDATE()) / 86400 AS nvarchar(10)) + N'd '
-                                             + RIGHT(N'0' + CAST(DATEDIFF(SECOND, i.sqlserver_start_time, GETDATE()) % 86400 / 3600 AS nvarchar(2)), 2) + N'h '
-                                             + RIGHT(N'0' + CAST(DATEDIFF(SECOND, i.sqlserver_start_time, GETDATE()) % 3600 / 60 AS nvarchar(2)), 2) + N'm'),
-             (13, N'Windows started',        CONVERT(nvarchar(16), DATEADD(SECOND, -CAST(i.ms_ticks / 1000 AS int), GETDATE()), 120)),
-             (14, N'Windows uptime',         CAST(i.ms_ticks / 1000 / 86400 AS nvarchar(10)) + N'd '
-                                             + RIGHT(N'0' + CAST(i.ms_ticks / 1000 % 86400 / 3600 AS nvarchar(2)), 2) + N'h '
-                                             + RIGHT(N'0' + CAST(i.ms_ticks / 1000 % 3600 / 60 AS nvarchar(2)), 2) + N'm'),
-             (15, N'Logical CPUs',           CAST(i.cpu_count AS nvarchar(20))),
-             (16, N'Schedulers',             CAST(i.scheduler_count AS nvarchar(20))),
-             (17, N'Physical memory (MB)',   CAST(i.physical_memory_kb / 1024 AS nvarchar(20))),
-             (18, N'Memory model',           CAST(i.sql_memory_model_desc AS nvarchar(4000)))
-         ) AS v(seq, property, value)
-         ORDER BY v.seq;
-    -- SQL Server services
-    IF OBJECT_ID(N'tempdb..#svc') IS NULL
-         SELECT N'SQL Server services' AS [section], N'Not collected' AS [result];
-    ELSE IF NOT EXISTS (SELECT servicename, status_desc AS status, startup_type_desc AS startup_type, service_account, ifi,
-                              CONVERT(nvarchar(19), last_startup_time, 120) AS last_startup FROM #svc)
-         SELECT N'SQL Server services' AS [section], N'None' AS [result];
-    ELSE SELECT N'SQL Server services' AS [section], servicename, status_desc AS status, startup_type_desc AS startup_type, service_account, ifi,
-                CONVERT(nvarchar(19), last_startup_time, 120) AS last_startup FROM #svc
-         ORDER BY servicename;
-    -- SSIS / SSRS / SSAS services on this server
-    IF OBJECT_ID(N'tempdb..#bi_svc') IS NULL
-         SELECT N'SSIS / SSRS / SSAS services on this server' AS [section], N'Not collected' AS [result];
-    ELSE IF NOT EXISTS (SELECT service, state, status FROM #bi_svc)
-         SELECT N'SSIS / SSRS / SSAS services on this server' AS [section], N'None' AS [result];
-    ELSE SELECT N'SSIS / SSRS / SSAS services on this server' AS [section], service, state, status FROM #bi_svc
-         ORDER BY service;
-    -- Vitals
-    IF OBJECT_ID(N'tempdb..#vitals') IS NULL
-         SELECT N'Vitals' AS [section], N'Not collected' AS [result];
-    ELSE IF NOT EXISTS (SELECT metric, value, status FROM #vitals)
-         SELECT N'Vitals' AS [section], N'None' AS [result];
-    ELSE SELECT N'Vitals' AS [section], metric, value, status FROM #vitals
-         ORDER BY seq;
-    -- Databases & backups
-    IF OBJECT_ID(N'tempdb..#db') IS NULL
-         SELECT N'Databases & backups' AS [section], N'Not collected' AS [result];
-    ELSE IF NOT EXISTS (SELECT d.name, d.state_desc AS state, d.user_access_desc AS user_access, d.recovery_model_desc AS recovery_model,
-                              d.compatibility_level AS compat, d.owner_name, d.size_mb, d.log_used_pct, d.log_reuse_wait_desc AS log_reuse_wait,
-                              ISNULL(d.ag_name, N'') AS ag_name, d.ag_role, ISNULL(d.ag_sync_state, N'') AS ag_sync_state,
-                              CONVERT(nvarchar(16), d.last_full, 120) AS last_full, CONVERT(nvarchar(16), d.last_diff, 120) AS last_diff,
-                              CONVERT(nvarchar(16), d.last_log, 120) AS last_log,
-                              d.status, d.notes
-                       FROM #db AS d)
-         SELECT N'Databases & backups' AS [section], N'None' AS [result];
-    ELSE SELECT N'Databases & backups' AS [section], d.name, d.state_desc AS state, d.user_access_desc AS user_access, d.recovery_model_desc AS recovery_model,
-                d.compatibility_level AS compat, d.owner_name, d.size_mb, d.log_used_pct, d.log_reuse_wait_desc AS log_reuse_wait,
-                ISNULL(d.ag_name, N'') AS ag_name, d.ag_role, ISNULL(d.ag_sync_state, N'') AS ag_sync_state,
-                CONVERT(nvarchar(16), d.last_full, 120) AS last_full, CONVERT(nvarchar(16), d.last_diff, 120) AS last_diff,
-                CONVERT(nvarchar(16), d.last_log, 120) AS last_log,
-                d.status, d.notes
-         FROM #db AS d
-         ORDER BY d.database_id;
-    -- Always On - replicas (nodes)
-    IF OBJECT_ID(N'tempdb..#agr') IS NULL
-         SELECT N'Always On - replicas (nodes)' AS [section], N'Not collected' AS [result];
-    ELSE IF NOT EXISTS (SELECT ag_name, replica_node, ISNULL(primary_replica, N'') AS primary_replica, ISNULL(role_desc, N'') AS role,
-                              availability_mode_desc AS availability_mode, failover_mode_desc AS failover_mode, ISNULL(connected_state_desc, N'') AS connected_state,
-                              ISNULL(synchronization_health_desc, N'') AS sync_health, secondary_role_allow_connections_desc AS readable,
-                              ISNULL(endpoint_url, N'') AS endpoint_url, backup_priority, ISNULL(listeners, N'') AS listeners, status
-                       FROM #agr)
-         SELECT N'Always On - replicas (nodes)' AS [section], N'None' AS [result];
-    ELSE SELECT N'Always On - replicas (nodes)' AS [section], ag_name, replica_node, ISNULL(primary_replica, N'') AS primary_replica, ISNULL(role_desc, N'') AS role,
-                availability_mode_desc AS availability_mode, failover_mode_desc AS failover_mode, ISNULL(connected_state_desc, N'') AS connected_state,
-                ISNULL(synchronization_health_desc, N'') AS sync_health, secondary_role_allow_connections_desc AS readable,
-                ISNULL(endpoint_url, N'') AS endpoint_url, backup_priority, ISNULL(listeners, N'') AS listeners, status
-         FROM #agr
-         ORDER BY ag_name, replica_node;
-    -- Always On - listeners (IP / DHCP)
-    IF NOT EXISTS (SELECT ag.name AS ag_name, l.dns_name AS listener, l.port,
-                              ISNULL(ip.ip_address, N'') AS ip_address, ISNULL(ip.ip_subnet_mask, N'') AS subnet_mask,
-                              CASE ip.is_dhcp WHEN 1 THEN N'DHCP' WHEN 0 THEN N'Static' ELSE N'' END AS ip_type,
-                              ISNULL(ip.network_subnet_ip + N'/' + CAST(ip.network_subnet_prefix_length AS nvarchar(5)), N'') AS network_subnet,
-                              ISNULL(ip.state_desc, N'') AS ip_state, l.is_conformant
-                       FROM sys.availability_group_listeners AS l
-                       JOIN sys.availability_groups AS ag ON ag.group_id = l.group_id
-                       LEFT JOIN sys.availability_group_listener_ip_addresses AS ip ON ip.listener_id = l.listener_id)
-         SELECT N'Always On - listeners (IP / DHCP)' AS [section], N'None' AS [result];
-    ELSE SELECT N'Always On - listeners (IP / DHCP)' AS [section], ag.name AS ag_name, l.dns_name AS listener, l.port,
-                ISNULL(ip.ip_address, N'') AS ip_address, ISNULL(ip.ip_subnet_mask, N'') AS subnet_mask,
-                CASE ip.is_dhcp WHEN 1 THEN N'DHCP' WHEN 0 THEN N'Static' ELSE N'' END AS ip_type,
-                ISNULL(ip.network_subnet_ip + N'/' + CAST(ip.network_subnet_prefix_length AS nvarchar(5)), N'') AS network_subnet,
-                ISNULL(ip.state_desc, N'') AS ip_state, l.is_conformant
-         FROM sys.availability_group_listeners AS l
-         JOIN sys.availability_groups AS ag ON ag.group_id = l.group_id
-         LEFT JOIN sys.availability_group_listener_ip_addresses AS ip ON ip.listener_id = l.listener_id
-         ORDER BY ag_name, listener, ip_address;
-    -- Always On - databases per replica
-    IF OBJECT_ID(N'tempdb..#agdb') IS NULL
-         SELECT N'Always On - databases per replica' AS [section], N'Not collected' AS [result];
-    ELSE IF NOT EXISTS (SELECT ag_name, database_name, replica_node, role, synchronization_state_desc AS sync_state,
-                              synchronization_health_desc AS sync_health, is_suspended, send_queue_kb, redo_queue_kb, status FROM #agdb)
-         SELECT N'Always On - databases per replica' AS [section], N'None' AS [result];
-    ELSE SELECT N'Always On - databases per replica' AS [section], ag_name, database_name, replica_node, role, synchronization_state_desc AS sync_state,
-                synchronization_health_desc AS sync_health, is_suspended, send_queue_kb, redo_queue_kb, status FROM #agdb
-         ORDER BY ag_name, database_name, replica_node;
-    -- Cluster & quorum
-    IF OBJECT_ID(N'tempdb..#cluster') IS NULL
-         SELECT N'Cluster & quorum' AS [section], N'Not collected' AS [result];
-    ELSE IF NOT EXISTS (SELECT member_name, cluster_name, quorum_type_desc AS quorum_type, quorum_state_desc AS quorum_state,
-                              member_type_desc AS member_type, member_state_desc AS member_state, number_of_quorum_votes AS votes, status FROM #cluster)
-         SELECT N'Cluster & quorum' AS [section], N'None' AS [result];
-    ELSE SELECT N'Cluster & quorum' AS [section], member_name, cluster_name, quorum_type_desc AS quorum_type, quorum_state_desc AS quorum_state,
-                member_type_desc AS member_type, member_state_desc AS member_state, number_of_quorum_votes AS votes, status FROM #cluster
-         ORDER BY member_name;
-    -- Disk space
-    IF OBJECT_ID(N'tempdb..#disk') IS NULL
-         SELECT N'Disk space' AS [section], N'Not collected' AS [result];
-    ELSE IF NOT EXISTS (SELECT volume, ISNULL(label, N'') AS label, total_gb, free_gb, free_pct, status FROM #disk)
-         SELECT N'Disk space' AS [section], N'None' AS [result];
-    ELSE SELECT N'Disk space' AS [section], volume, ISNULL(label, N'') AS label, total_gb, free_gb, free_pct, status FROM #disk
-         ORDER BY volume;
-    -- Severe error log entries (24 h)
-    IF OBJECT_ID(N'tempdb..#errlog') IS NULL
-         SELECT N'Severe error log entries (24 h)' AS [section], N'Not collected' AS [result];
-    ELSE IF NOT EXISTS (SELECT TOP (50) LogDate AS log_time, ProcessInfo AS source, message FROM #errlog ORDER BY LogDate DESC)
-         SELECT N'Severe error log entries (24 h)' AS [section], N'None' AS [result];
-    ELSE SELECT TOP (50) N'Severe error log entries (24 h)' AS [section], LogDate AS log_time, ProcessInfo AS source, message FROM #errlog ORDER BY LogDate DESC;
-    -- sp_configure (key settings and pending changes)
-    IF NOT EXISTS (SELECT name, CAST(value_in_use AS nvarchar(100)) AS value_in_use, CAST(value AS nvarchar(100)) AS configured
-                       FROM sys.configurations
-                       WHERE CAST(value AS sql_variant) <> CAST(value_in_use AS sql_variant)
-                          OR name IN (N'max server memory (MB)', N'min server memory (MB)', N'max degree of parallelism', N'cost threshold for parallelism',
-                                      N'optimize for ad hoc workloads', N'backup compression default', N'remote admin connections', N'Database Mail XPs',
-                                      N'xp_cmdshell', N'clr enabled', N'blocked process threshold (s)', N'fill factor (%)', N'priority boost', N'lightweight pooling'))
-         SELECT N'sp_configure (key settings and pending changes)' AS [section], N'None' AS [result];
-    ELSE SELECT N'sp_configure (key settings and pending changes)' AS [section], name, CAST(value_in_use AS nvarchar(100)) AS value_in_use, CAST(value AS nvarchar(100)) AS configured
-         FROM sys.configurations
-         WHERE CAST(value AS sql_variant) <> CAST(value_in_use AS sql_variant)
-            OR name IN (N'max server memory (MB)', N'min server memory (MB)', N'max degree of parallelism', N'cost threshold for parallelism',
-                        N'optimize for ad hoc workloads', N'backup compression default', N'remote admin connections', N'Database Mail XPs',
-                        N'xp_cmdshell', N'clr enabled', N'blocked process threshold (s)', N'fill factor (%)', N'priority boost', N'lightweight pooling')
-         ORDER BY name;
-    -- Linked servers
-    IF NOT EXISTS (SELECT name, ISNULL(product, N'') AS product, ISNULL(provider, N'') AS provider, ISNULL(data_source, N'') AS data_source
-                       FROM sys.servers WHERE is_linked = 1)
-         SELECT N'Linked servers' AS [section], N'None' AS [result];
-    ELSE SELECT N'Linked servers' AS [section], name, ISNULL(product, N'') AS product, ISNULL(provider, N'') AS provider, ISNULL(data_source, N'') AS data_source
-         FROM sys.servers WHERE is_linked = 1
-         ORDER BY name;
-    -- Endpoints
-    IF NOT EXISTS (SELECT e.name, e.type_desc AS type, e.state_desc AS state, ISNULL(CAST(t.port AS nvarchar(10)), N'') AS port
-                       FROM sys.endpoints AS e LEFT JOIN sys.tcp_endpoints AS t ON t.endpoint_id = e.endpoint_id WHERE e.endpoint_id > 5)
-         SELECT N'Endpoints' AS [section], N'None' AS [result];
-    ELSE SELECT N'Endpoints' AS [section], e.name, e.type_desc AS type, e.state_desc AS state, ISNULL(CAST(t.port AS nvarchar(10)), N'') AS port
-         FROM sys.endpoints AS e LEFT JOIN sys.tcp_endpoints AS t ON t.endpoint_id = e.endpoint_id WHERE e.endpoint_id > 5
-         ORDER BY name;
-    -- Certificates
-    IF NOT EXISTS (SELECT name, CONVERT(nvarchar(10), expiry_date, 120) AS expiry FROM master.sys.certificates WHERE name NOT LIKE N'##%')
-         SELECT N'Certificates' AS [section], N'None' AS [result];
-    ELSE SELECT N'Certificates' AS [section], name, CONVERT(nvarchar(10), expiry_date, 120) AS expiry FROM master.sys.certificates WHERE name NOT LIKE N'##%'
-         ORDER BY name;
-    -- XE sessions
-    IF NOT EXISTS (SELECT s.name, CASE WHEN r.name IS NULL THEN N'stopped' ELSE N'running' END AS state
-                       FROM sys.server_event_sessions AS s LEFT JOIN sys.dm_xe_sessions AS r ON r.name = s.name)
-         SELECT N'XE sessions' AS [section], N'None' AS [result];
-    ELSE SELECT N'XE sessions' AS [section], s.name, CASE WHEN r.name IS NULL THEN N'stopped' ELSE N'running' END AS state
-         FROM sys.server_event_sessions AS s LEFT JOIN sys.dm_xe_sessions AS r ON r.name = s.name
-         ORDER BY name;
-
-END;   -- health check
-
-/*#############################################################################
-  PERFORMANCE WINDOW
-#############################################################################*/
-IF @NoPerf = 0
-BEGIN
-    DECLARE @pf_orig int, @pf_adv int, @pf_thrSet bit = 0, @pf_xe bit = 0, @pf_xeSql nvarchar(max), @pf_n int, @pf_i int = 0,
-            @pf_delay char(8), @pf_hasPdb bit = 0, @pf_start datetimeoffset = SYSDATETIMEOFFSET(), @pf_x xml, @pf_cached int = 0;
-
-    -- A previous run was stopped half-way: put its original threshold back first
-    IF EXISTS (SELECT 1 FROM #DBA_PerfCheck_State WHERE id = 1)
-    BEGIN
-        SELECT @pf_orig = orig_threshold FROM #DBA_PerfCheck_State WHERE id = 1;
-        BEGIN TRY
-            IF @pf_orig <> (SELECT CAST(value_in_use AS int) FROM sys.configurations WHERE name = N'blocked process threshold (s)')
-            BEGIN
-                SELECT @pf_adv = CAST(value_in_use AS int) FROM sys.configurations WHERE name = N'show advanced options';
-                IF @pf_adv = 0 BEGIN EXEC sys.sp_configure N'show advanced options', 1; RECONFIGURE; END;
-                EXEC sys.sp_configure N'blocked process threshold (s)', @pf_orig; RECONFIGURE;
-                IF @pf_adv = 0 BEGIN EXEC sys.sp_configure N'show advanced options', 0; RECONFIGURE; END;
-            END;
-            DELETE #DBA_PerfCheck_State WHERE id = 1;
-            SET @p_notes += N'Restored blocked process threshold (' + CAST(@pf_orig AS nvarchar(10)) + N' s) left by an interrupted run. ';
-        END TRY
-        BEGIN CATCH SET @p_notes += N'Could not restore the threshold left by an interrupted run: ' + ERROR_MESSAGE() + N' '; END CATCH;
-    END;
-
-    -- databases for 'Trans/s'
-    IF OBJECT_ID('tempdb..#pdb') IS NOT NULL DROP TABLE #pdb;
-    CREATE TABLE #pdb (name sysname PRIMARY KEY);
-    IF NULLIF(LTRIM(@PerfDatabases), N'') IS NOT NULL
-        INSERT #pdb (name)
-        SELECT DISTINCT LTRIM(RTRIM(x.d.value('.', 'nvarchar(128)')))
-        FROM (SELECT CAST(N'<d>' + REPLACE((SELECT @PerfDatabases FOR XML PATH('')), N',', N'</d><d>') + N'</d>' AS xml) AS v) AS s
-        CROSS APPLY s.v.nodes('/d') AS x(d)
-        WHERE LTRIM(RTRIM(x.d.value('.', 'nvarchar(128)'))) <> N'';
-    IF EXISTS (SELECT 1 FROM #pdb) SET @pf_hasPdb = 1;
-
-    -- 1. blocked process threshold + XE session (recorded first so it can always be undone)
-    SELECT @pf_orig = CAST(value_in_use AS int) FROM sys.configurations WHERE name = N'blocked process threshold (s)';
-    IF HAS_PERMS_BY_NAME(NULL, NULL, 'ALTER SETTINGS') = 1
-    BEGIN
-        BEGIN TRY
-            IF @pf_orig <> @BlockedThresholdSec
-            BEGIN
-                INSERT #DBA_PerfCheck_State (id, orig_threshold) VALUES (1, @pf_orig);
-                SELECT @pf_adv = CAST(value_in_use AS int) FROM sys.configurations WHERE name = N'show advanced options';
-                IF @pf_adv = 0 BEGIN EXEC sys.sp_configure N'show advanced options', 1; RECONFIGURE; END;
-                EXEC sys.sp_configure N'blocked process threshold (s)', @BlockedThresholdSec; RECONFIGURE;
-                IF @pf_adv = 0 BEGIN EXEC sys.sp_configure N'show advanced options', 0; RECONFIGURE; END;
-                SET @pf_thrSet = 1;
-            END;
-        END TRY
-        BEGIN CATCH SET @p_notes += N'Blocked process threshold not changed: ' + ERROR_MESSAGE() + N' '; END CATCH;
-    END
-    ELSE SET @p_notes += N'No ALTER SETTINGS permission - blocked process threshold not changed. ';
-
-    IF HAS_PERMS_BY_NAME(NULL, NULL, 'ALTER ANY EVENT SESSION') = 1
-    BEGIN
-        BEGIN TRY
-            IF EXISTS (SELECT 1 FROM sys.server_event_sessions WHERE name = N'DBA_PerfCheckJob') DROP EVENT SESSION DBA_PerfCheckJob ON SERVER;
-            SET @pf_xeSql = REPLACE(N'CREATE EVENT SESSION DBA_PerfCheckJob ON SERVER
-ADD EVENT sqlserver.blocked_process_report,
-ADD EVENT sqlserver.xml_deadlock_report
-ADD TARGET package0.ring_buffer (SET max_memory = 8192, max_events_limit = 2000)
-WITH (MAX_DISPATCH_LATENCY = 5 SECONDS, EVENT_RETENTION_MODE = ALLOW_SINGLE_EVENT_LOSS, STARTUP_STATE = OFF);', N'#LONG#', N'');
-            EXEC (@pf_xeSql);
-            ALTER EVENT SESSION DBA_PerfCheckJob ON SERVER STATE = START;
-            SET @pf_xe = 1;
-        END TRY
-        BEGIN CATCH SET @p_notes += N'XE session not started: ' + ERROR_MESSAGE() + N' '; END CATCH;
-    END
-    ELSE SET @p_notes += N'No ALTER ANY EVENT SESSION permission - no blocked process reports or deadlocks. ';
-
-    -- 2. plan cache baseline for the window's top queries
-    IF OBJECT_ID('tempdb..#qstart') IS NOT NULL DROP TABLE #qstart;
-    CREATE TABLE #qstart (query_hash binary(8) PRIMARY KEY, ec bigint, el bigint, cpu bigint, rd bigint);
-    IF @TopQueries = 1
-        INSERT #qstart (query_hash, ec, el, cpu, rd)
-        SELECT query_hash, SUM(execution_count), SUM(total_elapsed_time), SUM(total_worker_time), SUM(total_logical_reads)
-        FROM sys.dm_exec_query_stats WHERE query_hash IS NOT NULL GROUP BY query_hash;
-
-    -- 3. sample tables
-    IF OBJECT_ID('tempdb..#s_time')  IS NOT NULL DROP TABLE #s_time;
-    IF OBJECT_ID('tempdb..#s_pc')    IS NOT NULL DROP TABLE #s_pc;
-    IF OBJECT_ID('tempdb..#s_waits') IS NOT NULL DROP TABLE #s_waits;
-    IF OBJECT_ID('tempdb..#s_io')    IS NOT NULL DROP TABLE #s_io;
-    IF OBJECT_ID('tempdb..#s_sess')  IS NOT NULL DROP TABLE #s_sess;
-    IF OBJECT_ID('tempdb..#s_blk')   IS NOT NULL DROP TABLE #s_blk;
-    IF OBJECT_ID('tempdb..#s_prob')  IS NOT NULL DROP TABLE #s_prob;
-    IF OBJECT_ID('tempdb..#s_head')  IS NOT NULL DROP TABLE #s_head;
-    IF OBJECT_ID('tempdb..#s_grant') IS NOT NULL DROP TABLE #s_grant;
-    IF OBJECT_ID('tempdb..#s_tdbs')  IS NOT NULL DROP TABLE #s_tdbs;
-    IF OBJECT_ID('tempdb..#s_tdb')   IS NOT NULL DROP TABLE #s_tdb;
-    IF OBJECT_ID('tempdb..#s_ag')    IS NOT NULL DROP TABLE #s_ag;
-    IF OBJECT_ID('tempdb..#s_lsn')   IS NOT NULL DROP TABLE #s_lsn;
-    CREATE TABLE #s_time  (n int PRIMARY KEY, t datetime2(3));
-    CREATE TABLE #s_pc    (n int, obj nvarchar(128), ctr nvarchar(128), inst nvarchar(128), val bigint);
-    CREATE TABLE #s_waits (n int, grp nvarchar(60), wait_ms bigint);
-    CREATE TABLE #s_io    (n int, db nvarchar(128), ftype varchar(4), reads bigint, rstall bigint, writes bigint, wstall bigint);
-    CREATE TABLE #s_sess  (n int, program nvarchar(256), host nvarchar(256), login nvarchar(256), sessions int, active int);
-    CREATE TABLE #s_blk   (n int, blocked int, max_wait_ms bigint);
-    CREATE TABLE #s_prob  (n int, seen_at datetime, reason nvarchar(40), session_id int, login nvarchar(256), host nvarchar(256), program nvarchar(256),
-                           db nvarchar(128), status nvarchar(30), command nvarchar(32), wait_type nvarchar(60), wait_ms bigint, wait_resource nvarchar(256),
-                           blocked_by int, elapsed_s bigint, cpu_ms bigint, logical_reads bigint, writes bigint, granted_mb bigint, tempdb_mb decimal(18, 1),
-                           open_tran int, statement nvarchar(400), object_name nvarchar(256));
-    CREATE TABLE #s_head  (n int, seen_at datetime, session_id int, login nvarchar(256), host nvarchar(256), program nvarchar(256), db nvarchar(128),
-                           status nvarchar(30), open_tran int, blocked_sessions int, max_blocked_s bigint, own_wait nvarchar(60),
-                           last_request_end datetime, statement_source nvarchar(40), statement nvarchar(400));
-    CREATE TABLE #s_grant (n int, seen_at datetime, session_id int, login nvarchar(256), program nvarchar(256), db nvarchar(128), grant_state nvarchar(10),
-                           requested_mb bigint, granted_mb bigint, used_mb bigint, wait_ms bigint, dop int, statement nvarchar(400));
-    CREATE TABLE #s_tdbs  (n int, seen_at datetime, session_id int, login nvarchar(256), host nvarchar(256), program nvarchar(256),
-                           user_objects_mb decimal(18, 1), internal_objects_mb decimal(18, 1), status nvarchar(30), statement nvarchar(400));
-    CREATE TABLE #s_tdb   (n int, user_mb decimal(18, 1), internal_mb decimal(18, 1), version_mb decimal(18, 1), free_mb decimal(18, 1), alloc_waiters int);
-    CREATE TABLE #s_ag    (n int, ag_name nvarchar(128), db nvarchar(128), replica nvarchar(256), sync_state nvarchar(60), send_kb bigint, redo_kb bigint);
-    CREATE TABLE #s_lsn   (n int, listener nvarchar(63), ip nvarchar(48), connections int);
-
-    SET @pf_n = CASE WHEN @DurationMin * 60 / @SampleSec < 1 THEN 1 ELSE @DurationMin * 60 / @SampleSec END;
-    SET @pf_delay = CONVERT(char(8), DATEADD(SECOND, @SampleSec, 0), 108);
-
-    IF OBJECT_ID('tempdb..#xe') IS NOT NULL DROP TABLE #xe;
-    CREATE TABLE #xe (ev xml);
-
-    BEGIN TRY
-        -- 4. sampling loop
-        WHILE @pf_i <= @pf_n
-        BEGIN
-            INSERT #s_time (n, t) VALUES (@pf_i, SYSDATETIME());
-
-            INSERT #s_pc (n, obj, ctr, inst, val)
-            SELECT @pf_i, SUBSTRING(RTRIM(object_name), CHARINDEX(N':', object_name) + 1, 128), RTRIM(counter_name), RTRIM(instance_name), cntr_value
-            FROM sys.dm_os_performance_counters
-            WHERE (RTRIM(object_name) LIKE N'%:SQL Statistics'     AND counter_name IN (N'Batch Requests/sec', N'SQL Compilations/sec', N'SQL Re-Compilations/sec'))
-               OR (RTRIM(object_name) LIKE N'%:General Statistics' AND counter_name IN (N'User Connections', N'Processes blocked'))
-               OR (RTRIM(object_name) LIKE N'%:Locks'              AND instance_name = N'_Total'
-                                                                   AND counter_name IN (N'Lock Waits/sec', N'Lock Wait Time (ms)', N'Lock Timeouts (timeout > 0)/sec', N'Number of Deadlocks/sec'))
-               OR (RTRIM(object_name) LIKE N'%:Buffer Manager'     AND counter_name IN (N'Page life expectancy', N'Buffer cache hit ratio', N'Buffer cache hit ratio base'))
-               OR (RTRIM(object_name) LIKE N'%:Memory Manager'     AND counter_name IN (N'Memory Grants Pending', N'Target Server Memory (KB)', N'Total Server Memory (KB)'))
-               OR (RTRIM(object_name) LIKE N'%:Databases'          AND counter_name IN (N'Transactions/sec', N'Log Flush Wait Time', N'Log Bytes Flushed/sec'))
-               OR (RTRIM(object_name) LIKE N'%:Transactions'       AND counter_name = N'Version Store Size (KB)')
-               OR (RTRIM(object_name) LIKE N'%:Database Replica'   AND counter_name IN (N'Transaction Delay', N'Mirrored Write Transactions/sec'));
-
-            INSERT #s_waits (n, grp, wait_ms)
-            SELECT @pf_i, grp, SUM(wait_time_ms)
-            FROM (SELECT CASE WHEN wait_type LIKE N'LCK[_]M[_]%'     THEN N'LCK_M_*'
-                              WHEN wait_type LIKE N'PAGEIOLATCH[_]%' THEN N'PAGEIOLATCH_*'
-                              WHEN wait_type LIKE N'PAGELATCH[_]%'   THEN N'PAGELATCH_*'
-                              WHEN wait_type IN (N'WRITELOG', N'CXPACKET', N'CXCONSUMER', N'SOS_SCHEDULER_YIELD', N'HADR_SYNC_COMMIT', N'RESOURCE_SEMAPHORE') THEN wait_type
-                         END AS grp, wait_time_ms
-                  FROM sys.dm_os_wait_stats) AS w
-            WHERE grp IS NOT NULL GROUP BY grp;
-
-            INSERT #s_io (n, db, ftype, reads, rstall, writes, wstall)
-            SELECT @pf_i, DB_NAME(vfs.database_id), CASE WHEN mf.type = 1 THEN 'LOG' ELSE 'DATA' END,
-                   SUM(vfs.num_of_reads), SUM(vfs.io_stall_read_ms), SUM(vfs.num_of_writes), SUM(vfs.io_stall_write_ms)
-            FROM sys.dm_io_virtual_file_stats(NULL, NULL) AS vfs
-            JOIN sys.master_files AS mf ON mf.database_id = vfs.database_id AND mf.file_id = vfs.file_id
-            GROUP BY vfs.database_id, CASE WHEN mf.type = 1 THEN 'LOG' ELSE 'DATA' END;
-
-            INSERT #s_sess (n, program, host, login, sessions, active)
-            SELECT @pf_i, ISNULL(s.program_name, N''), ISNULL(s.host_name, N''), s.login_name, COUNT(*), SUM(CASE WHEN r.session_id IS NULL THEN 0 ELSE 1 END)
-            FROM sys.dm_exec_sessions AS s LEFT JOIN sys.dm_exec_requests AS r ON r.session_id = s.session_id
-            WHERE s.is_user_process = 1 AND s.session_id <> @@SPID
-            GROUP BY s.program_name, s.host_name, s.login_name;
-
-            INSERT #s_blk (n, blocked, max_wait_ms)
-            SELECT @pf_i, COUNT(*), ISNULL(MAX(wait_time), 0)
-            FROM sys.dm_exec_requests WHERE blocking_session_id > 0 AND wait_time >= @BlockedThresholdSec * 1000;
-
-            -- problem sessions: blocked, I/O / log / memory / tempdb waits, long running
-            INSERT #s_prob
-            SELECT TOP (25) @pf_i, GETDATE(),
-                   CASE WHEN r.blocking_session_id > 0 AND r.wait_time >= @BlockedThresholdSec * 1000 THEN N'Blocked'
-                        WHEN r.wait_type LIKE N'PAGEIOLATCH[_]%' OR r.wait_type IN (N'IO_COMPLETION', N'ASYNC_IO_COMPLETION') THEN N'I/O wait'
-                        WHEN r.wait_type = N'WRITELOG' THEN N'Log write wait'
-                        WHEN r.wait_type = N'RESOURCE_SEMAPHORE' THEN N'Memory grant wait'
-                        WHEN r.wait_type LIKE N'PAGELATCH[_]%' AND r.wait_resource LIKE N'2:%' THEN N'TempDB contention'
-                        ELSE N'Long running' END,
-                   r.session_id, s.login_name, ISNULL(s.host_name, N''), ISNULL(s.program_name, N''), ISNULL(DB_NAME(r.database_id), N''),
-                   r.status, r.command, ISNULL(r.wait_type, N''), r.wait_time, ISNULL(r.wait_resource, N''), r.blocking_session_id,
-                   r.total_elapsed_time / 1000, r.cpu_time, r.logical_reads, r.writes, r.granted_query_memory * 8 / 1024, ISNULL(tu.tempdb_mb, 0),
-                   r.open_transaction_count,
-                   ISNULL(LEFT(LTRIM(SUBSTRING(t.text, r.statement_start_offset / 2 + 1,
-                          (CASE WHEN r.statement_end_offset = -1 THEN DATALENGTH(t.text) ELSE r.statement_end_offset END - r.statement_start_offset) / 2 + 1)), 400), N''),
-                   ISNULL(OBJECT_NAME(t.objectid, t.dbid), N'')
-            FROM sys.dm_exec_requests AS r
-            JOIN sys.dm_exec_sessions AS s ON s.session_id = r.session_id
-            OUTER APPLY sys.dm_exec_sql_text(r.sql_handle) AS t
-            OUTER APPLY (SELECT SUM(tsu.user_objects_alloc_page_count - tsu.user_objects_dealloc_page_count
-                                    + tsu.internal_objects_alloc_page_count - tsu.internal_objects_dealloc_page_count) * 8 / 1024.0 AS tempdb_mb
-                         FROM sys.dm_db_task_space_usage AS tsu WHERE tsu.session_id = r.session_id AND tsu.request_id = r.request_id) AS tu
-            WHERE s.is_user_process = 1 AND r.session_id <> @@SPID
-              AND (   (r.blocking_session_id > 0 AND r.wait_time >= @BlockedThresholdSec * 1000)
-                   OR r.wait_type LIKE N'PAGEIOLATCH[_]%' OR r.wait_type IN (N'IO_COMPLETION', N'ASYNC_IO_COMPLETION', N'WRITELOG', N'RESOURCE_SEMAPHORE')
-                   OR (r.wait_type LIKE N'PAGELATCH[_]%' AND r.wait_resource LIKE N'2:%')
-                   OR r.total_elapsed_time >= @LongQuerySec * 1000)
-            ORDER BY CASE WHEN r.blocking_session_id > 0 THEN 0 ELSE 1 END, r.total_elapsed_time DESC;
-
-            -- head blockers (incl. idle sessions holding an open transaction: last statement they ran)
-            ;WITH b AS (
-                SELECT blocking_session_id AS sid, COUNT(*) AS blocked_sessions, MAX(wait_time) AS max_wait_ms
-                FROM sys.dm_exec_requests WHERE blocking_session_id > 0 AND blocking_session_id <> session_id
-                GROUP BY blocking_session_id HAVING MAX(wait_time) >= @BlockedThresholdSec * 1000)
-            INSERT #s_head
-            SELECT TOP (10) @pf_i, GETDATE(), b.sid, s.login_name, ISNULL(s.host_name, N''), ISNULL(s.program_name, N''),
-                   ISNULL(DB_NAME(COALESCE(r.database_id, s.database_id)), N''), s.status, s.open_transaction_count, b.blocked_sessions, b.max_wait_ms / 1000,
-                   ISNULL(r.wait_type, N''), s.last_request_end_time,
-                   CASE WHEN r.session_id IS NULL THEN N'last statement (session idle)' ELSE N'running now' END,
-                   ISNULL(LEFT(LTRIM(CASE WHEN r.session_id IS NOT NULL
-                               THEN SUBSTRING(t.text, r.statement_start_offset / 2 + 1,
-                                    (CASE WHEN r.statement_end_offset = -1 THEN DATALENGTH(t.text) ELSE r.statement_end_offset END - r.statement_start_offset) / 2 + 1)
-                               ELSE t.text END), 400), N'')
-            FROM b
-            JOIN sys.dm_exec_sessions AS s ON s.session_id = b.sid
-            LEFT JOIN sys.dm_exec_requests AS r ON r.session_id = b.sid
-            OUTER APPLY (SELECT TOP (1) c.most_recent_sql_handle FROM sys.dm_exec_connections AS c WHERE c.session_id = b.sid) AS c
-            OUTER APPLY sys.dm_exec_sql_text(COALESCE(r.sql_handle, c.most_recent_sql_handle)) AS t
-            WHERE NOT EXISTS (SELECT 1 FROM sys.dm_exec_requests AS r2 WHERE r2.session_id = b.sid AND r2.blocking_session_id > 0 AND r2.blocking_session_id <> r2.session_id)
-            ORDER BY b.blocked_sessions DESC;
-
-            -- memory grants: waiting, or big
-            INSERT #s_grant
-            SELECT TOP (10) @pf_i, GETDATE(), mg.session_id, s.login_name, ISNULL(s.program_name, N''), ISNULL(DB_NAME(r.database_id), N''),
-                   CASE WHEN mg.grant_time IS NULL THEN N'WAITING' ELSE N'granted' END,
-                   mg.requested_memory_kb / 1024, ISNULL(mg.granted_memory_kb, 0) / 1024, ISNULL(mg.used_memory_kb, 0) / 1024, ISNULL(mg.wait_time_ms, 0), mg.dop,
-                   ISNULL(LEFT(LTRIM(SUBSTRING(t.text, ISNULL(r.statement_start_offset, 0) / 2 + 1,
-                          (CASE WHEN ISNULL(r.statement_end_offset, -1) = -1 THEN DATALENGTH(t.text) ELSE r.statement_end_offset END - ISNULL(r.statement_start_offset, 0)) / 2 + 1)), 400), N'')
-            FROM sys.dm_exec_query_memory_grants AS mg
-            JOIN sys.dm_exec_sessions AS s ON s.session_id = mg.session_id
-            LEFT JOIN sys.dm_exec_requests AS r ON r.session_id = mg.session_id AND r.request_id = mg.request_id
-            OUTER APPLY sys.dm_exec_sql_text(mg.sql_handle) AS t
-            WHERE mg.session_id <> @@SPID AND (mg.grant_time IS NULL OR mg.granted_memory_kb >= @BigGrantMB * 1024)
-            ORDER BY CASE WHEN mg.grant_time IS NULL THEN 0 ELSE 1 END, mg.requested_memory_kb DESC;
-
-            -- tempdb users
-            INSERT #s_tdbs
-            SELECT TOP (10) @pf_i, GETDATE(), u.session_id, s.login_name, ISNULL(s.host_name, N''), ISNULL(s.program_name, N''),
-                   u.user_mb, u.internal_mb, s.status, ISNULL(LEFT(LTRIM(t.text), 400), N'')
-            FROM (SELECT session_id, SUM(user_pages) * 8 / 1024.0 AS user_mb, SUM(internal_pages) * 8 / 1024.0 AS internal_mb
-                  FROM (SELECT session_id, user_objects_alloc_page_count - user_objects_dealloc_page_count AS user_pages,
-                               internal_objects_alloc_page_count - internal_objects_dealloc_page_count AS internal_pages
-                        FROM sys.dm_db_session_space_usage
-                        UNION ALL
-                        SELECT session_id, user_objects_alloc_page_count - user_objects_dealloc_page_count,
-                               internal_objects_alloc_page_count - internal_objects_dealloc_page_count
-                        FROM sys.dm_db_task_space_usage) AS x
-                  GROUP BY session_id) AS u
-            JOIN sys.dm_exec_sessions AS s ON s.session_id = u.session_id AND s.is_user_process = 1
-            LEFT JOIN sys.dm_exec_requests AS r ON r.session_id = u.session_id
-            OUTER APPLY (SELECT TOP (1) c.most_recent_sql_handle FROM sys.dm_exec_connections AS c WHERE c.session_id = u.session_id) AS c
-            OUTER APPLY sys.dm_exec_sql_text(COALESCE(r.sql_handle, c.most_recent_sql_handle)) AS t
-            WHERE u.user_mb + u.internal_mb >= @TempdbSessionMB
-            ORDER BY u.user_mb + u.internal_mb DESC;
-
-            INSERT #s_tdb (n, user_mb, internal_mb, version_mb, free_mb, alloc_waiters)
-            SELECT @pf_i, SUM(user_object_reserved_page_count) * 8 / 1024.0, SUM(internal_object_reserved_page_count) * 8 / 1024.0,
-                   SUM(version_store_reserved_page_count) * 8 / 1024.0, SUM(unallocated_extent_page_count) * 8 / 1024.0,
-                   (SELECT COUNT(*) FROM sys.dm_os_waiting_tasks WHERE wait_type LIKE N'PAGELATCH[_]%' AND resource_description LIKE N'2:%')
-            FROM tempdb.sys.dm_db_file_space_usage;
-
-            IF CAST(SERVERPROPERTY('IsHadrEnabled') AS int) = 1
-            BEGIN
-                INSERT #s_ag (n, ag_name, db, replica, sync_state, send_kb, redo_kb)
-                SELECT @pf_i, ag.name, adc.database_name, ar.replica_server_name, ISNULL(drs.synchronization_state_desc, N''),
-                       ISNULL(drs.log_send_queue_size, 0), ISNULL(drs.redo_queue_size, 0)
-                FROM sys.dm_hadr_database_replica_states AS drs
-                JOIN sys.availability_replicas AS ar ON ar.replica_id = drs.replica_id
-                JOIN sys.availability_groups AS ag ON ag.group_id = drs.group_id
-                JOIN sys.availability_databases_cluster AS adc ON adc.group_database_id = drs.group_database_id;
-
-                INSERT #s_lsn (n, listener, ip, connections)
-                SELECT @pf_i, l.dns_name, ip.ip_address, COUNT(c.session_id)
-                FROM sys.availability_group_listeners AS l
-                JOIN sys.availability_group_listener_ip_addresses AS ip ON ip.listener_id = l.listener_id
-                LEFT JOIN sys.dm_exec_connections AS c ON c.local_net_address = ip.ip_address AND c.local_tcp_port = l.port
-                WHERE @IgnoreEmptyAgs = 0 OR EXISTS (SELECT 1 FROM sys.availability_databases_cluster AS adc WHERE adc.group_id = l.group_id)
-                GROUP BY l.dns_name, ip.ip_address;
-            END;
-
-            IF @pf_i < @pf_n WAITFOR DELAY @pf_delay;
-            SET @pf_i += 1;
-        END;   -- sampling loop
-
-        -- 5. Extended Events: blocked process reports, deadlocks, long queries
-        IF @pf_xe = 1 AND EXISTS (SELECT 1 FROM sys.dm_xe_sessions WHERE name = N'DBA_PerfCheckJob')
-        BEGIN
-            WAITFOR DELAY '00:00:06';   -- MAX_DISPATCH_LATENCY: let the last events reach the target
-            SELECT @pf_x = CAST(t.target_data AS xml)
-            FROM sys.dm_xe_session_targets AS t
-            JOIN sys.dm_xe_sessions AS se ON se.address = t.event_session_address
-            WHERE se.name = N'DBA_PerfCheckJob' AND t.target_name = N'ring_buffer';
-            INSERT #xe (ev) SELECT n.query('.') FROM @pf_x.nodes('/RingBufferTarget/event') AS q(n);
-        END;
-    END TRY
-    BEGIN CATCH
-        SET @p_notes += N'Performance window stopped early: ' + ERROR_MESSAGE() + N' ';
-    END CATCH;
-
-    -- 6. put the server back: drop the XE session, restore the threshold
-    BEGIN TRY
-        IF EXISTS (SELECT 1 FROM sys.server_event_sessions WHERE name = N'DBA_PerfCheckJob') DROP EVENT SESSION DBA_PerfCheckJob ON SERVER;
-    END TRY
-    BEGIN CATCH SET @p_notes += N'XE session DBA_PerfCheckJob not dropped: ' + ERROR_MESSAGE() + N' '; END CATCH;
-    IF @pf_thrSet = 1
-    BEGIN
-        BEGIN TRY
-            SELECT @pf_adv = CAST(value_in_use AS int) FROM sys.configurations WHERE name = N'show advanced options';
-            IF @pf_adv = 0 BEGIN EXEC sys.sp_configure N'show advanced options', 1; RECONFIGURE; END;
-            EXEC sys.sp_configure N'blocked process threshold (s)', @pf_orig; RECONFIGURE;
-            IF @pf_adv = 0 BEGIN EXEC sys.sp_configure N'show advanced options', 0; RECONFIGURE; END;
-            DELETE #DBA_PerfCheck_State WHERE id = 1;
-        END TRY
-        BEGIN CATCH
-            SET @p_notes += N'Threshold NOT restored (' + ERROR_MESSAGE() + N') - run: EXEC sp_configure ''blocked process threshold (s)'', '
-                          + CAST(@pf_orig AS nvarchar(10)) + N'; RECONFIGURE; ';
-        END CATCH;
-    END;
-
-    -- 7. XE results
-    IF OBJECT_ID('tempdb..#x_blocked') IS NOT NULL DROP TABLE #x_blocked;
-    IF OBJECT_ID('tempdb..#x_dl')      IS NOT NULL DROP TABLE #x_dl;
-    IF OBJECT_ID('tempdb..#x_dlproc')  IS NOT NULL DROP TABLE #x_dlproc;
-    SELECT DATEADD(MINUTE, DATEDIFF(MINUTE, GETUTCDATE(), GETDATE()), ev.value('(event/@timestamp)[1]', 'datetime2')) AS event_time,
-           ev.value('(event/data[@name="duration"]/value)[1]', 'bigint') / 1000000 AS blocked_s,
-           ISNULL(ev.value('(event/data[@name="database_name"]/value)[1]', 'nvarchar(128)'), N'') AS db,
-           ISNULL(ev.value('(event/data[@name="blocked_process"]/value/blocked-process-report/blocked-process/process/@spid)[1]', 'nvarchar(10)'), N'') AS blocked_spid,
-           ISNULL(ev.value('(event/data[@name="blocked_process"]/value/blocked-process-report/blocking-process/process/@spid)[1]', 'nvarchar(10)'), N'') AS blocking_spid,
-           ISNULL(LEFT(LTRIM(ev.value('(event/data[@name="blocked_process"]/value/blocked-process-report/blocked-process/process/inputbuf)[1]', 'nvarchar(max)')), 300), N'') AS blocked_sql,
-           ISNULL(LEFT(LTRIM(ev.value('(event/data[@name="blocked_process"]/value/blocked-process-report/blocking-process/process/inputbuf)[1]', 'nvarchar(max)')), 300), N'') AS blocking_sql
-    INTO #x_blocked
-    FROM #xe WHERE ev.value('(event/@name)[1]', 'nvarchar(60)') = N'blocked_process_report';
-
-    SELECT ROW_NUMBER() OVER (ORDER BY ev.value('(event/@timestamp)[1]', 'datetime2')) AS deadlock_no,
-           DATEADD(MINUTE, DATEDIFF(MINUTE, GETUTCDATE(), GETDATE()), ev.value('(event/@timestamp)[1]', 'datetime2')) AS event_time,
-           ev.value('count(event/data[@name="xml_report"]/value/deadlock/process-list/process)', 'int') AS processes,
-           ev.query('event/data[@name="xml_report"]/value/deadlock') AS deadlock_graph
-    INTO #x_dl
-    FROM #xe WHERE ev.value('(event/@name)[1]', 'nvarchar(60)') = N'xml_deadlock_report';
-
-    SELECT d.deadlock_no, d.event_time,
-           CASE WHEN p.n.value('@id', 'nvarchar(50)') = d.deadlock_graph.value('(deadlock/victim-list/victimProcess/@id)[1]', 'nvarchar(50)') THEN N'VICTIM' ELSE N'' END AS victim,
-           ISNULL(p.n.value('@spid', 'nvarchar(10)'), N'') AS session_id, ISNULL(p.n.value('@loginname', 'nvarchar(128)'), N'') AS login,
-           ISNULL(p.n.value('@hostname', 'nvarchar(128)'), N'') AS host, ISNULL(p.n.value('@clientapp', 'nvarchar(128)'), N'') AS app,
-           ISNULL(DB_NAME(p.n.value('@currentdb', 'int')), N'') AS db, ISNULL(p.n.value('@isolationlevel', 'nvarchar(60)'), N'') AS isolation,
-           ISNULL(p.n.value('@lockMode', 'nvarchar(20)'), N'') AS lock_mode, ISNULL(p.n.value('@waitresource', 'nvarchar(200)'), N'') AS wait_resource,
-           ISNULL(LEFT(LTRIM(p.n.value('(inputbuf)[1]', 'nvarchar(max)')), 400), N'') AS statement
-    INTO #x_dlproc
-    FROM #x_dl AS d CROSS APPLY d.deadlock_graph.nodes('deadlock/process-list/process') AS p(n);
-
-    -- 8. top queries of the window: plan cache now minus the baseline, per query_hash
-    IF OBJECT_ID('tempdb..#qtop') IS NOT NULL DROP TABLE #qtop;
-    CREATE TABLE #qtop (query_hash binary(8), executions bigint, total_duration_ms decimal(19, 1), avg_duration_ms decimal(19, 1),
-                        total_cpu_ms decimal(19, 1), total_logical_reads bigint, sql_handle varbinary(64), plan_handle varbinary(64),
-                        stmt_start int, stmt_end int, rn_d int, rn_c int, rn_r int);
-    IF @TopQueries = 1
-    BEGIN
-        IF OBJECT_ID('tempdb..#qraw') IS NOT NULL DROP TABLE #qraw;
-        SELECT query_hash, sql_handle, plan_handle, statement_start_offset, statement_end_offset,
-               execution_count, total_elapsed_time, total_worker_time, total_logical_reads,
-               ROW_NUMBER() OVER (PARTITION BY query_hash ORDER BY total_elapsed_time DESC) AS rn
-        INTO #qraw FROM sys.dm_exec_query_stats WHERE query_hash IS NOT NULL;
-        SET @pf_cached = @@ROWCOUNT;
-
-        WITH e AS (
-            SELECT query_hash, SUM(execution_count) AS ec, SUM(total_elapsed_time) AS el, SUM(total_worker_time) AS cpu, SUM(total_logical_reads) AS rd,
-                   MAX(CASE WHEN rn = 1 THEN sql_handle END) AS sh, MAX(CASE WHEN rn = 1 THEN plan_handle END) AS ph,
-                   MAX(CASE WHEN rn = 1 THEN statement_start_offset END) AS so, MAX(CASE WHEN rn = 1 THEN statement_end_offset END) AS eo
-            FROM #qraw GROUP BY query_hash),
-        d AS (
-            SELECT e.query_hash, e.sh, e.ph, e.so, e.eo,
-                   CASE WHEN s.query_hash IS NULL OR e.ec < s.ec THEN e.ec  ELSE e.ec  - s.ec  END AS ec,
-                   CASE WHEN s.query_hash IS NULL OR e.ec < s.ec THEN e.el  ELSE e.el  - s.el  END AS el,
-                   CASE WHEN s.query_hash IS NULL OR e.ec < s.ec THEN e.cpu ELSE e.cpu - s.cpu END AS cpu,
-                   CASE WHEN s.query_hash IS NULL OR e.ec < s.ec THEN e.rd  ELSE e.rd  - s.rd  END AS rd
-            FROM e LEFT JOIN #qstart AS s ON s.query_hash = e.query_hash),
-        r AS (
-            SELECT *, ROW_NUMBER() OVER (ORDER BY el DESC) AS rn_d, ROW_NUMBER() OVER (ORDER BY cpu DESC) AS rn_c, ROW_NUMBER() OVER (ORDER BY rd DESC) AS rn_r
-            FROM d WHERE ec > 0)
-        INSERT #qtop
-        SELECT query_hash, ec, CAST(el / 1000.0 AS decimal(19, 1)), CAST(el / 1000.0 / ec AS decimal(19, 1)), CAST(cpu / 1000.0 AS decimal(19, 1)), rd,
-               sh, ph, so, eo, rn_d, rn_c, rn_r
-        FROM r WHERE rn_d <= 25 OR rn_c <= 25 OR rn_r <= 25;   -- candidates; @HideDatabase's are removed below
-    END;
-    IF OBJECT_ID('tempdb..#qtx') IS NOT NULL DROP TABLE #qtx;
-    SELECT q.*, ISNULL(DB_NAME(COALESCE(t.dbid, CONVERT(int, pa.value))), N'') AS db,
-           ISNULL(LEFT(LTRIM(SUBSTRING(t.text, q.stmt_start / 2 + 1,
-                  (CASE WHEN q.stmt_end = -1 THEN DATALENGTH(t.text) ELSE q.stmt_end END - q.stmt_start) / 2 + 1)), 400), N'') AS query_text,
-           ISNULL(OBJECT_NAME(t.objectid, t.dbid), N'') AS object_name
-    INTO #qtx
-    FROM #qtop AS q
-    OUTER APPLY sys.dm_exec_sql_text(q.sql_handle) AS t
-    OUTER APPLY (SELECT value FROM sys.dm_exec_plan_attributes(q.plan_handle) WHERE attribute = N'dbid') AS pa;
-    DELETE #qtx WHERE db = @HideDatabase;   -- e.g. this check's own queries in DBAdmin
-    WITH x AS (SELECT rn_d, rn_c, rn_r,
-                      ROW_NUMBER() OVER (ORDER BY total_duration_ms DESC) AS nd, ROW_NUMBER() OVER (ORDER BY total_cpu_ms DESC) AS nc,
-                      ROW_NUMBER() OVER (ORDER BY total_logical_reads DESC) AS nr FROM #qtx)
-    UPDATE x SET rn_d = nd, rn_c = nc, rn_r = nr;
-
-    -- @HideDatabase (DBAdmin): not in file latency, transactions/s, problem sessions, head blockers, memory grants
-    DELETE #s_io    WHERE db = @HideDatabase;
-    DELETE #s_pc    WHERE obj = N'Databases' AND inst = @HideDatabase;
-    DELETE #s_prob  WHERE db = @HideDatabase;
-    DELETE #s_head  WHERE db = @HideDatabase;
-    DELETE #s_grant WHERE db = @HideDatabase;
-
-    -- @PrimaryOnly: drop the samples of AGs where this instance is SECONDARY (their databases and listeners)
-    IF @PrimaryOnly = 1
-    BEGIN
-        DELETE #s_ag  WHERE ag_name IN (SELECT ag_name FROM #rp_ag WHERE role_desc = N'SECONDARY');
-        DELETE #s_lsn WHERE listener IN (SELECT listener FROM #rp_sls);
-        DELETE #s_io  WHERE db IN (SELECT db FROM #rp_sdb);
-        DELETE #s_pc  WHERE obj = N'Databases' AND inst IN (SELECT db FROM #rp_sdb);
-    END;
-
-    -- 9. per-interval metrics
-    IF OBJECT_ID('tempdb..#iv0') IS NOT NULL DROP TABLE #iv0;
-    IF OBJECT_ID('tempdb..#pcd') IS NOT NULL DROP TABLE #pcd;
-    IF OBJECT_ID('tempdb..#iv')  IS NOT NULL DROP TABLE #iv;
-    SELECT b.n, b.t, CAST(DATEDIFF(MILLISECOND, a.t, b.t) / 1000.0 AS float) AS dt
-    INTO #iv0 FROM #s_time AS b JOIN #s_time AS a ON a.n = b.n - 1 WHERE b.t > a.t;
-    SET @p_intervals = (SELECT COUNT(*) FROM #iv0);
-
-    SELECT b.n, b.obj, b.ctr, b.inst, b.val AS v, CASE WHEN b.val >= a.val THEN b.val - a.val ELSE 0 END AS d
-    INTO #pcd FROM #s_pc AS b JOIN #s_pc AS a ON a.n = b.n - 1 AND a.obj = b.obj AND a.ctr = b.ctr AND a.inst = b.inst;
-
-    WITH pc AS (
-        SELECT p.n,
-               SUM(CASE WHEN p.ctr = N'Batch Requests/sec' THEN p.d END) AS batch_d,
-               SUM(CASE WHEN p.obj = N'Databases' AND p.ctr = N'Transactions/sec'
-                         AND ((@pf_hasPdb = 1 AND pd.name IS NOT NULL) OR (@pf_hasPdb = 0 AND p.inst = N'_Total')) THEN p.d END) AS tx_d,
-               SUM(CASE WHEN p.ctr = N'SQL Compilations/sec' THEN p.d END) AS comp_d,
-               SUM(CASE WHEN p.ctr = N'SQL Re-Compilations/sec' THEN p.d END) AS recomp_d,
-               MAX(CASE WHEN p.ctr = N'User Connections' THEN p.v END) AS user_conn,
-               SUM(CASE WHEN p.obj = N'Locks' AND p.ctr = N'Lock Waits/sec' THEN p.d END) AS lw_d,
-               SUM(CASE WHEN p.obj = N'Locks' AND p.ctr = N'Lock Wait Time (ms)' THEN p.d END) AS lwt_d,
-               SUM(CASE WHEN p.obj = N'Locks' AND p.ctr = N'Lock Timeouts (timeout > 0)/sec' THEN p.d END) AS lto_d,   -- real timeouts only: 'Lock Timeouts/sec' also counts NOWAIT / timeout-0 probes
-               SUM(CASE WHEN p.obj = N'Locks' AND p.ctr = N'Number of Deadlocks/sec' THEN p.d END) AS dl_d,
-               MAX(CASE WHEN p.ctr = N'Page life expectancy' THEN p.v END) AS ple,
-               MAX(CASE WHEN p.ctr = N'Buffer cache hit ratio' THEN p.v END) AS bchr,
-               MAX(CASE WHEN p.ctr = N'Buffer cache hit ratio base' THEN p.v END) AS bchr_base,
-               MAX(CASE WHEN p.ctr = N'Memory Grants Pending' THEN p.v END) AS grants_pending,
-               MAX(CASE WHEN p.ctr = N'Target Server Memory (KB)' THEN p.v END) AS target_kb,
-               MAX(CASE WHEN p.ctr = N'Total Server Memory (KB)' THEN p.v END) AS total_kb,
-               SUM(CASE WHEN p.obj = N'Databases' AND p.ctr = N'Log Flush Wait Time' AND p.inst = N'_Total' THEN p.d END) AS lfw_d,
-               SUM(CASE WHEN p.obj = N'Databases' AND p.ctr = N'Log Bytes Flushed/sec' AND p.inst = N'_Total' THEN p.d END) AS lbf_d,
-               MAX(CASE WHEN p.ctr = N'Version Store Size (KB)' THEN p.v END) AS vs_kb,
-               SUM(CASE WHEN p.obj = N'Database Replica' AND p.ctr = N'Transaction Delay' AND p.inst = N'_Total' THEN p.d END) AS td_d,
-               SUM(CASE WHEN p.obj = N'Database Replica' AND p.ctr = N'Mirrored Write Transactions/sec' AND p.inst = N'_Total' THEN p.d END) AS mw_d
-        FROM #pcd AS p LEFT JOIN #pdb AS pd ON pd.name = p.inst
-        GROUP BY p.n)
-    SELECT i.n, i.t,
-           CAST(ISNULL(pc.batch_d, 0) / i.dt AS decimal(18, 1))   AS batch_s,
-           CAST(ISNULL(pc.tx_d, 0) / i.dt AS decimal(18, 1))      AS tx_s,
-           CAST(ISNULL(pc.comp_d, 0) / i.dt AS decimal(18, 1))    AS comp_s,
-           CAST(ISNULL(pc.recomp_d, 0) / i.dt AS decimal(18, 1))  AS recomp_s,
-           ISNULL(pc.user_conn, 0)                                 AS user_conn,
-           CAST(ISNULL(pc.lw_d, 0) / i.dt AS decimal(18, 1))      AS lock_waits_s,
-           CAST(ISNULL(pc.lwt_d, 0) / i.dt AS decimal(18, 1))     AS lock_wait_ms_s,
-           CAST(ISNULL(pc.lto_d, 0) / i.dt AS decimal(18, 1))     AS lock_timeouts_s,
-           CAST(ISNULL(pc.dl_d, 0) / i.dt AS decimal(18, 3))      AS deadlocks_s,
-           ISNULL(pc.dl_d, 0)                                      AS deadlocks,
-           ISNULL(pc.lto_d, 0)                                     AS lock_timeouts,
-           ISNULL(bk.blocked, 0)                                   AS blocked,
-           CAST(ISNULL(bk.max_wait_ms, 0) / 1000.0 AS decimal(18, 1)) AS max_block_s,
-           ISNULL(pc.ple, 0)                                       AS ple,
-           CAST(pc.bchr * 100.0 / NULLIF(pc.bchr_base, 0) AS decimal(5, 1)) AS buffer_hit_pct,
-           ISNULL(pc.grants_pending, 0)                            AS grants_pending,
-           ISNULL(pc.target_kb, 0) / 1024                          AS target_mb,
-           ISNULL(pc.total_kb, 0) / 1024                           AS total_mb,
-           CAST(io.rs * 1.0 / NULLIF(io.r, 0) AS decimal(18, 1))   AS data_read_ms,
-           CAST(io.ws * 1.0 / NULLIF(io.w, 0) AS decimal(18, 1))   AS log_write_ms,
-           CAST(ISNULL(pc.lfw_d, 0) / i.dt AS decimal(18, 1))     AS log_flush_wait_ms_s,
-           CAST(ISNULL(pc.lbf_d, 0) / i.dt / 1048576.0 AS decimal(18, 2)) AS log_mb_s,
-           CAST(td.user_mb + td.internal_mb + td.version_mb AS decimal(18, 1)) AS tempdb_used_mb,
-           CAST(ISNULL(pc.vs_kb, 0) / 1024.0 AS decimal(18, 1))   AS version_store_mb,
-           ISNULL(td.alloc_waiters, 0)                             AS tempdb_alloc_waits,
-           CAST(ISNULL(ag.send_kb, 0) / 1024.0 AS decimal(18, 1)) AS ag_send_mb,
-           CAST(ISNULL(ag.redo_kb, 0) / 1024.0 AS decimal(18, 1)) AS ag_redo_mb,
-           CAST(pc.td_d * 1.0 / NULLIF(pc.mw_d, 0) AS decimal(18, 1)) AS ag_trans_delay_ms,
-           ISNULL(ls.conns, 0)                                     AS listener_conns
-    INTO #iv
-    FROM #iv0 AS i
-    LEFT JOIN pc ON pc.n = i.n
-    LEFT JOIN #s_blk AS bk ON bk.n = i.n
-    LEFT JOIN #s_tdb AS td ON td.n = i.n
-    OUTER APPLY (SELECT SUM(CASE WHEN b.ftype = 'DATA' THEN b.reads - a.reads END) AS r, SUM(CASE WHEN b.ftype = 'DATA' THEN b.rstall - a.rstall END) AS rs,
-                        SUM(CASE WHEN b.ftype = 'LOG' THEN b.writes - a.writes END) AS w, SUM(CASE WHEN b.ftype = 'LOG' THEN b.wstall - a.wstall END) AS ws
-                 FROM #s_io AS b JOIN #s_io AS a ON a.n = b.n - 1 AND a.db = b.db AND a.ftype = b.ftype
-                 WHERE b.n = i.n AND b.reads >= a.reads AND b.writes >= a.writes) AS io
-    OUTER APPLY (SELECT MAX(send_kb) AS send_kb, MAX(redo_kb) AS redo_kb FROM #s_ag WHERE n = i.n) AS ag
-    OUTER APPLY (SELECT SUM(connections) AS conns FROM #s_lsn WHERE n = i.n) AS ls;
-
-    -- window summary: avg / min / max of every metric
-    IF OBJECT_ID('tempdb..#psum') IS NOT NULL DROP TABLE #psum;
-    SELECT u.seq AS _seq, u.area, u.metric, CAST(AVG(u.v) AS decimal(18, 1)) AS [avg], CAST(MIN(u.v) AS decimal(18, 1)) AS [min], CAST(MAX(u.v) AS decimal(18, 1)) AS [max]
-    INTO #psum
-    FROM #iv AS i
-    CROSS APPLY (VALUES
-        (1, N'Throughput', N'Batch requests/s', CAST(i.batch_s AS float)), (2, N'Throughput', N'Transactions/s' + CASE WHEN @pf_hasPdb = 1 THEN N' (' + @PerfDatabases + N')' ELSE N'' END, i.tx_s),
-        (3, N'Compilation', N'Compilations/s', i.comp_s), (4, N'Compilation', N'Re-compilations/s', i.recomp_s),
-        (5, N'Connections', N'User connections', i.user_conn),
-        (6, N'Locking', N'Lock waits/s', i.lock_waits_s), (7, N'Locking', N'Lock wait time ms/s', i.lock_wait_ms_s),
-        (8, N'Locking', N'Lock timeouts/s', i.lock_timeouts_s), (9, N'Locking', N'Deadlocks/s', i.deadlocks_s),
-        (10, N'Locking', N'Sessions blocked > threshold', i.blocked), (11, N'Locking', N'Longest block (s)', i.max_block_s),
-        (12, N'Memory', N'Page life expectancy (s)', i.ple), (13, N'Memory', N'Buffer cache hit ratio %', i.buffer_hit_pct),
-        (14, N'Memory', N'Memory grants pending', i.grants_pending), (15, N'Memory', N'Target server memory MB', i.target_mb),
-        (16, N'Memory', N'Total server memory MB', i.total_mb),
-        (17, N'I/O', N'Data file read latency ms', i.data_read_ms), (18, N'I/O', N'Log file write latency ms', i.log_write_ms),
-        (19, N'I/O', N'Log flush wait ms/s', i.log_flush_wait_ms_s), (20, N'I/O', N'Log MB flushed/s', i.log_mb_s),
-        (21, N'TempDB', N'TempDB used MB', i.tempdb_used_mb), (22, N'TempDB', N'Version store MB', i.version_store_mb),
-        (23, N'TempDB', N'Allocation waits (tasks)', i.tempdb_alloc_waits),
-        (24, N'Always On', N'Log send queue MB (max replica)', i.ag_send_mb), (25, N'Always On', N'Redo queue MB (max replica)', i.ag_redo_mb),
-        (26, N'Always On', N'Transaction delay ms', i.ag_trans_delay_ms), (27, N'Always On', N'Listener connections', i.listener_conns)
-    ) AS u(seq, area, metric, v)
-    GROUP BY u.seq, u.area, u.metric;
-
-    -- waits per interval (ms waited in the interval)
-    IF OBJECT_ID('tempdb..#pwaits') IS NOT NULL DROP TABLE #pwaits;
-    SELECT i.n AS _n, CONVERT(char(8), i.t, 108) AS [time],
-           SUM(CASE WHEN b.grp = N'LCK_M_*' THEN b.wait_ms - a.wait_ms END) AS [LCK_M_*],
-           SUM(CASE WHEN b.grp = N'PAGEIOLATCH_*' THEN b.wait_ms - a.wait_ms END) AS [PAGEIOLATCH_*],
-           SUM(CASE WHEN b.grp = N'PAGELATCH_*' THEN b.wait_ms - a.wait_ms END) AS [PAGELATCH_*],
-           SUM(CASE WHEN b.grp = N'WRITELOG' THEN b.wait_ms - a.wait_ms END) AS [WRITELOG],
-           SUM(CASE WHEN b.grp = N'CXPACKET' THEN b.wait_ms - a.wait_ms END) AS [CXPACKET],
-           SUM(CASE WHEN b.grp = N'CXCONSUMER' THEN b.wait_ms - a.wait_ms END) AS [CXCONSUMER],
-           SUM(CASE WHEN b.grp = N'SOS_SCHEDULER_YIELD' THEN b.wait_ms - a.wait_ms END) AS [SOS_SCHEDULER_YIELD],
-           SUM(CASE WHEN b.grp = N'HADR_SYNC_COMMIT' THEN b.wait_ms - a.wait_ms END) AS [HADR_SYNC_COMMIT],
-           SUM(CASE WHEN b.grp = N'RESOURCE_SEMAPHORE' THEN b.wait_ms - a.wait_ms END) AS [RESOURCE_SEMAPHORE]
-    INTO #pwaits
-    FROM #iv0 AS i
-    JOIN #s_waits AS b ON b.n = i.n
-    JOIN #s_waits AS a ON a.n = i.n - 1 AND a.grp = b.grp AND b.wait_ms >= a.wait_ms
-    GROUP BY i.n, i.t;
-
-    -- 10. performance issues
-    IF OBJECT_ID('tempdb..#pissues') IS NOT NULL DROP TABLE #pissues;
-    CREATE TABLE #pissues (severity varchar(10), area varchar(40), item nvarchar(300), detail nvarchar(2000));
-    INSERT #pissues SELECT 'WARNING', 'Memory', N'Page Life Expectancy', N'Dropped to ' + CAST(MIN(ple) AS nvarchar(20)) + N' s (threshold ' + CAST(@PleMin AS nvarchar(10)) + N' s)'
-        FROM #iv HAVING MIN(ple) < @PleMin;
-    INSERT #pissues SELECT 'WARNING', 'Memory', N'Memory Grants Pending', N'Up to ' + CAST(MAX(grants_pending) AS nvarchar(20)) + N' queries waiting for memory'
-        FROM #iv HAVING MAX(grants_pending) > 0;
-    INSERT #pissues SELECT 'WARNING', 'Memory', N'RESOURCE_SEMAPHORE waits', CAST(SUM([RESOURCE_SEMAPHORE]) AS nvarchar(30)) + N' ms waited for query memory'
-        FROM #pwaits HAVING SUM([RESOURCE_SEMAPHORE]) > 0;
-    INSERT #pissues SELECT 'WARNING', 'Locking', N'Deadlocks', CAST(CASE WHEN (SELECT COUNT(*) FROM #x_dl) > ISNULL(SUM(deadlocks), 0) THEN (SELECT COUNT(*) FROM #x_dl) ELSE ISNULL(SUM(deadlocks), 0) END AS nvarchar(20)) + N' deadlock(s) in the window'
-        FROM #iv HAVING SUM(deadlocks) > 0 OR (SELECT COUNT(*) FROM #x_dl) > 0;
-    INSERT #pissues SELECT 'WARNING', 'Locking', N'Blocking', N'Sessions blocked over ' + CAST(@BlockedThresholdSec AS nvarchar(10)) + N' s: up to ' + CAST(ISNULL(MAX(blocked), 0) AS nvarchar(10))
-                         + N' at a time, ' + CAST((SELECT COUNT(*) FROM #x_blocked) AS nvarchar(10)) + N' blocked process report(s), longest ' + CAST(ISNULL(MAX(max_block_s), 0) AS nvarchar(20)) + N' s'
-        FROM #iv HAVING MAX(blocked) > 0 OR (SELECT COUNT(*) FROM #x_blocked) > 0;
-    INSERT #pissues SELECT 'WARNING', 'Locking', N'Lock timeouts', CAST(SUM(lock_timeouts) AS nvarchar(20)) + N' lock timeout(s) - requests that waited and gave up (LOCK_TIMEOUT > 0)' FROM #iv HAVING SUM(lock_timeouts) > 0;
-    INSERT #pissues SELECT 'WARNING', 'I/O', N'Data file read latency', N'Average ' + CAST(CAST(AVG(data_read_ms) AS decimal(18, 1)) AS nvarchar(20)) + N' ms (threshold ' + CAST(@DataReadMs AS nvarchar(10)) + N' ms)'
-        FROM #iv HAVING AVG(data_read_ms) > @DataReadMs;
-    INSERT #pissues SELECT 'WARNING', 'I/O', N'Log file write latency', N'Average ' + CAST(CAST(AVG(log_write_ms) AS decimal(18, 1)) AS nvarchar(20)) + N' ms (threshold ' + CAST(@LogWriteMs AS nvarchar(10)) + N' ms)'
-        FROM #iv HAVING AVG(log_write_ms) > @LogWriteMs;
-    INSERT #pissues SELECT 'WARNING', 'TempDB', N'Allocation contention', N'Up to ' + CAST(MAX(tempdb_alloc_waits) AS nvarchar(10)) + N' tasks waiting on tempdb allocation pages'
-        FROM #iv HAVING MAX(tempdb_alloc_waits) > 0;
-    INSERT #pissues SELECT DISTINCT 'CRITICAL', 'Always On', db + N' on ' + replica, N'Not synchronizing during the window (' + sync_state + N')'
-        FROM #s_ag WHERE sync_state NOT IN (N'SYNCHRONIZED', N'SYNCHRONIZING', N'');
-    INSERT #pissues SELECT 'WARNING', 'Always On', N'Log send queue', N'Peaked at ' + CAST(MAX(ag_send_mb) AS nvarchar(20)) + N' MB (threshold ' + CAST(@AgSendQueueMB AS nvarchar(10)) + N' MB)'
-        FROM #iv HAVING MAX(ag_send_mb) > @AgSendQueueMB;
-    INSERT #pissues SELECT 'WARNING', 'Locking', N'Idle session ' + CAST(session_id AS nvarchar(10)) + N' holding locks',
-                           login + N' on ' + host + N' (' + program + N') left a transaction open and blocked ' + CAST(MAX(blocked_sessions) AS nvarchar(10))
-                           + N' session(s) for up to ' + CAST(MAX(max_blocked_s) AS nvarchar(20)) + N' s - last statement: ' + statement
-        FROM #s_head WHERE statement_source LIKE N'last statement%' AND open_tran > 0
-        GROUP BY session_id, login, host, program, statement;
-    INSERT #pissues SELECT 'WARNING', 'Memory', N'Queries waiting for memory', CAST(COUNT(DISTINCT session_id) AS nvarchar(10)) + N' session(s) waited for a memory grant - see Memory grants'
-        FROM #s_grant WHERE grant_state = N'WAITING' HAVING COUNT(*) > 0;
-    IF @p_notes <> N'' INSERT #pissues VALUES ('WARNING', 'Collection', N'Performance window', LEFT(@p_notes, 1990));
-
-    SELECT @p_pCrit = SUM(CASE WHEN severity = 'CRITICAL' THEN 1 ELSE 0 END), @p_pWarn = SUM(CASE WHEN severity = 'WARNING' THEN 1 ELSE 0 END) FROM #pissues;
-    SET @p_pCrit = ISNULL(@p_pCrit, 0); SET @p_pWarn = ISNULL(@p_pWarn, 0);
-END;   -- performance window
-
-IF @NoPerf = 0
-BEGIN
-    -- ---- performance report ----
-    -- Performance - needs attention
-    IF OBJECT_ID(N'tempdb..#pissues') IS NULL
-         SELECT N'Performance - needs attention' AS [section], N'Not collected' AS [result];
-    ELSE IF NOT EXISTS (SELECT severity, area, item, detail FROM #pissues)
-         SELECT N'Performance - needs attention' AS [section], N'None' AS [result];
-    ELSE SELECT N'Performance - needs attention' AS [section], severity, area, item, detail FROM #pissues
-         ORDER BY CASE severity WHEN 'CRITICAL' THEN 0 ELSE 1 END, area, item;
-    -- Performance summary for the window
-    IF OBJECT_ID(N'tempdb..#psum') IS NULL
-         SELECT N'Performance summary for the window' AS [section], N'Not collected' AS [result];
-    ELSE IF NOT EXISTS (SELECT area, metric, [avg], [min], [max] FROM #psum)
-         SELECT N'Performance summary for the window' AS [section], N'None' AS [result];
-    ELSE SELECT N'Performance summary for the window' AS [section], area, metric, [avg], [min], [max] FROM #psum
-         ORDER BY _seq;
-    -- Head blockers (top of each blocking chain)
-    IF OBJECT_ID(N'tempdb..#s_head') IS NULL
-         SELECT N'Head blockers (top of each blocking chain)' AS [section], N'Not collected' AS [result];
-    ELSE IF NOT EXISTS (SELECT MIN(seen_at) AS first_seen, MAX(seen_at) AS last_seen, COUNT(*) AS samples, session_id, MAX(login) AS login, MAX(host) AS host,
-                              MAX(program) AS program, MAX(db) AS db, MAX(status) AS status, MAX(open_tran) AS open_tran, MAX(blocked_sessions) AS blocked_sessions,
-                              MAX(max_blocked_s) AS max_blocked_s, MAX(statement_source) AS statement_source, statement
-                       FROM #s_head GROUP BY session_id, statement)
-         SELECT N'Head blockers (top of each blocking chain)' AS [section], N'None' AS [result];
-    ELSE SELECT N'Head blockers (top of each blocking chain)' AS [section], MIN(seen_at) AS first_seen, MAX(seen_at) AS last_seen, COUNT(*) AS samples, session_id, MAX(login) AS login, MAX(host) AS host,
-                MAX(program) AS program, MAX(db) AS db, MAX(status) AS status, MAX(open_tran) AS open_tran, MAX(blocked_sessions) AS blocked_sessions,
-                MAX(max_blocked_s) AS max_blocked_s, MAX(statement_source) AS statement_source, statement
-         FROM #s_head GROUP BY session_id, statement
-         ORDER BY max_blocked_s DESC;
-    -- Problem sessions (blocked, I/O / log / memory / tempdb waits, long running)
-    IF OBJECT_ID(N'tempdb..#s_prob') IS NULL
-         SELECT N'Problem sessions (blocked, I/O / log / memory / tempdb waits, long running)' AS [section], N'Not collected' AS [result];
-    ELSE IF NOT EXISTS (SELECT MIN(seen_at) AS first_seen, MAX(seen_at) AS last_seen, COUNT(*) AS samples, reason, session_id, MAX(login) AS login,
-                              MAX(host) AS host, MAX(program) AS program, MAX(db) AS db, MAX(command) AS command, MAX(wait_type) AS wait_type, MAX(wait_ms) AS max_wait_ms,
-                              MAX(wait_resource) AS wait_resource, MAX(blocked_by) AS blocked_by, MAX(elapsed_s) AS max_elapsed_s, MAX(cpu_ms) AS max_cpu_ms,
-                              MAX(logical_reads) AS max_reads, MAX(writes) AS max_writes, MAX(granted_mb) AS granted_mb, MAX(tempdb_mb) AS tempdb_mb, MAX(open_tran) AS open_tran,
-                              MAX(object_name) AS object_name, statement
-                       FROM #s_prob GROUP BY session_id, reason, statement)
-         SELECT N'Problem sessions (blocked, I/O / log / memory / tempdb waits, long running)' AS [section], N'None' AS [result];
-    ELSE SELECT N'Problem sessions (blocked, I/O / log / memory / tempdb waits, long running)' AS [section], MIN(seen_at) AS first_seen, MAX(seen_at) AS last_seen, COUNT(*) AS samples, reason, session_id, MAX(login) AS login,
-                MAX(host) AS host, MAX(program) AS program, MAX(db) AS db, MAX(command) AS command, MAX(wait_type) AS wait_type, MAX(wait_ms) AS max_wait_ms,
-                MAX(wait_resource) AS wait_resource, MAX(blocked_by) AS blocked_by, MAX(elapsed_s) AS max_elapsed_s, MAX(cpu_ms) AS max_cpu_ms,
-                MAX(logical_reads) AS max_reads, MAX(writes) AS max_writes, MAX(granted_mb) AS granted_mb, MAX(tempdb_mb) AS tempdb_mb, MAX(open_tran) AS open_tran,
-                MAX(object_name) AS object_name, statement
-         FROM #s_prob GROUP BY session_id, reason, statement
-         ORDER BY max_elapsed_s DESC;
-    -- Memory grants (waiting, or big)
-    IF OBJECT_ID(N'tempdb..#s_grant') IS NULL
-         SELECT N'Memory grants (waiting, or big)' AS [section], N'Not collected' AS [result];
-    ELSE IF NOT EXISTS (SELECT MIN(seen_at) AS first_seen, MAX(seen_at) AS last_seen, COUNT(*) AS samples, session_id, MAX(login) AS login, MAX(program) AS program,
-                              MAX(db) AS db, MAX(grant_state) AS grant_state, MAX(requested_mb) AS requested_mb, MAX(granted_mb) AS granted_mb, MAX(used_mb) AS used_mb,
-                              MAX(wait_ms) AS max_wait_ms, MAX(dop) AS dop, statement
-                       FROM #s_grant GROUP BY session_id, statement)
-         SELECT N'Memory grants (waiting, or big)' AS [section], N'None' AS [result];
-    ELSE SELECT N'Memory grants (waiting, or big)' AS [section], MIN(seen_at) AS first_seen, MAX(seen_at) AS last_seen, COUNT(*) AS samples, session_id, MAX(login) AS login, MAX(program) AS program,
-                MAX(db) AS db, MAX(grant_state) AS grant_state, MAX(requested_mb) AS requested_mb, MAX(granted_mb) AS granted_mb, MAX(used_mb) AS used_mb,
-                MAX(wait_ms) AS max_wait_ms, MAX(dop) AS dop, statement
-         FROM #s_grant GROUP BY session_id, statement
-         ORDER BY requested_mb DESC;
-    -- TempDB users
-    IF OBJECT_ID(N'tempdb..#s_tdbs') IS NULL
-         SELECT N'TempDB users' AS [section], N'Not collected' AS [result];
-    ELSE IF NOT EXISTS (SELECT MIN(seen_at) AS first_seen, MAX(seen_at) AS last_seen, COUNT(*) AS samples, session_id, MAX(login) AS login, MAX(host) AS host,
-                              MAX(program) AS program, MAX(user_objects_mb) AS user_objects_mb, MAX(internal_objects_mb) AS internal_objects_mb, statement
-                       FROM #s_tdbs GROUP BY session_id, statement)
-         SELECT N'TempDB users' AS [section], N'None' AS [result];
-    ELSE SELECT N'TempDB users' AS [section], MIN(seen_at) AS first_seen, MAX(seen_at) AS last_seen, COUNT(*) AS samples, session_id, MAX(login) AS login, MAX(host) AS host,
-                MAX(program) AS program, MAX(user_objects_mb) AS user_objects_mb, MAX(internal_objects_mb) AS internal_objects_mb, statement
-         FROM #s_tdbs GROUP BY session_id, statement
-         ORDER BY user_objects_mb DESC;
-    -- Per interval
-    IF OBJECT_ID(N'tempdb..#iv') IS NULL
-         SELECT N'Per interval' AS [section], N'Not collected' AS [result];
-    ELSE IF NOT EXISTS (SELECT CONVERT(char(8), t, 108) AS [time], batch_s AS [batch req/s], tx_s AS [trans/s], comp_s AS [compiles/s], recomp_s AS [recompiles/s],
-                              user_conn AS [user conns], lock_waits_s AS [lock waits/s], lock_wait_ms_s AS [lock wait ms/s], lock_timeouts_s AS [lock timeouts/s],
-                              deadlocks_s AS [deadlocks/s], blocked AS [blocked], max_block_s AS [max block s], ple AS [PLE s], buffer_hit_pct AS [buffer hit %],
-                              grants_pending AS [grants pending], target_mb AS [target MB], total_mb AS [total MB], data_read_ms AS [data read ms], log_write_ms AS [log write ms],
-                              log_flush_wait_ms_s AS [log flush wait ms/s], log_mb_s AS [log MB/s], tempdb_used_mb AS [tempdb used MB], version_store_mb AS [version store MB],
-                              tempdb_alloc_waits AS [tempdb alloc waits], ag_send_mb AS [AG send queue MB], ag_redo_mb AS [AG redo queue MB],
-                              ag_trans_delay_ms AS [AG trans delay ms], listener_conns AS [listener conns]
-                       FROM #iv)
-         SELECT N'Per interval' AS [section], N'None' AS [result];
-    ELSE SELECT N'Per interval' AS [section], CONVERT(char(8), t, 108) AS [time], batch_s AS [batch req/s], tx_s AS [trans/s], comp_s AS [compiles/s], recomp_s AS [recompiles/s],
-                user_conn AS [user conns], lock_waits_s AS [lock waits/s], lock_wait_ms_s AS [lock wait ms/s], lock_timeouts_s AS [lock timeouts/s],
-                deadlocks_s AS [deadlocks/s], blocked AS [blocked], max_block_s AS [max block s], ple AS [PLE s], buffer_hit_pct AS [buffer hit %],
-                grants_pending AS [grants pending], target_mb AS [target MB], total_mb AS [total MB], data_read_ms AS [data read ms], log_write_ms AS [log write ms],
-                log_flush_wait_ms_s AS [log flush wait ms/s], log_mb_s AS [log MB/s], tempdb_used_mb AS [tempdb used MB], version_store_mb AS [version store MB],
-                tempdb_alloc_waits AS [tempdb alloc waits], ag_send_mb AS [AG send queue MB], ag_redo_mb AS [AG redo queue MB],
-                ag_trans_delay_ms AS [AG trans delay ms], listener_conns AS [listener conns]
-         FROM #iv
-         ORDER BY n;
-    -- Wait stats per interval (ms waited)
-    IF OBJECT_ID(N'tempdb..#pwaits') IS NULL
-         SELECT N'Wait stats per interval (ms waited)' AS [section], N'Not collected' AS [result];
-    ELSE IF NOT EXISTS (SELECT [time], [LCK_M_*], [PAGEIOLATCH_*], [PAGELATCH_*], [WRITELOG], [CXPACKET], [CXCONSUMER], [SOS_SCHEDULER_YIELD], [HADR_SYNC_COMMIT], [RESOURCE_SEMAPHORE] FROM #pwaits)
-         SELECT N'Wait stats per interval (ms waited)' AS [section], N'None' AS [result];
-    ELSE SELECT N'Wait stats per interval (ms waited)' AS [section], [time], [LCK_M_*], [PAGEIOLATCH_*], [PAGELATCH_*], [WRITELOG], [CXPACKET], [CXCONSUMER], [SOS_SCHEDULER_YIELD], [HADR_SYNC_COMMIT], [RESOURCE_SEMAPHORE] FROM #pwaits
-         ORDER BY _n;
-    -- Transactions/sec per database
-    IF OBJECT_ID(N'tempdb..#iv0') IS NULL OR OBJECT_ID(N'tempdb..#pcd') IS NULL OR OBJECT_ID(N'tempdb..#pdb') IS NULL
-         SELECT N'Transactions/sec per database' AS [section], N'Not collected' AS [result];
-    ELSE IF NOT EXISTS (SELECT TOP (5) p.inst AS [database], CAST(AVG(p.d / i.dt) AS decimal(18, 1)) AS [avg trans/s], CAST(MAX(p.d / i.dt) AS decimal(18, 1)) AS [peak trans/s]
-                       FROM #pcd AS p JOIN #iv0 AS i ON i.n = p.n
-                       WHERE p.obj = N'Databases' AND p.ctr = N'Transactions/sec' AND p.inst NOT IN (N'_Total', N'mssqlsystemresource')
-                         AND (NOT EXISTS (SELECT 1 FROM #pdb) OR p.inst IN (SELECT name FROM #pdb))
-                       GROUP BY p.inst ORDER BY AVG(p.d / i.dt) DESC)
-         SELECT N'Transactions/sec per database' AS [section], N'None' AS [result];
-    ELSE SELECT TOP (5) N'Transactions/sec per database' AS [section], p.inst AS [database], CAST(AVG(p.d / i.dt) AS decimal(18, 1)) AS [avg trans/s], CAST(MAX(p.d / i.dt) AS decimal(18, 1)) AS [peak trans/s]
-         FROM #pcd AS p JOIN #iv0 AS i ON i.n = p.n
-         WHERE p.obj = N'Databases' AND p.ctr = N'Transactions/sec' AND p.inst NOT IN (N'_Total', N'mssqlsystemresource')
-           AND (NOT EXISTS (SELECT 1 FROM #pdb) OR p.inst IN (SELECT name FROM #pdb))
-         GROUP BY p.inst ORDER BY AVG(p.d / i.dt) DESC;
-    -- Data / log file latency in the window
-    IF OBJECT_ID(N'tempdb..#s_io') IS NULL OR OBJECT_ID(N'tempdb..#s_time') IS NULL
-         SELECT N'Data / log file latency in the window' AS [section], N'Not collected' AS [result];
-    ELSE IF NOT EXISTS (SELECT b.db AS [database], b.ftype AS file_type, b.reads - a.reads AS reads,
-                              CAST((b.rstall - a.rstall) * 1.0 / NULLIF(b.reads - a.reads, 0) AS decimal(18, 1)) AS [avg read ms],
-                              b.writes - a.writes AS writes, CAST((b.wstall - a.wstall) * 1.0 / NULLIF(b.writes - a.writes, 0) AS decimal(18, 1)) AS [avg write ms]
-                       FROM #s_io AS b JOIN #s_io AS a ON a.db = b.db AND a.ftype = b.ftype AND a.n = 0
-                       WHERE b.n = (SELECT MAX(n) FROM #s_time) AND b.reads >= a.reads AND b.writes >= a.writes AND (b.reads - a.reads) + (b.writes - a.writes) > 0)
-         SELECT N'Data / log file latency in the window' AS [section], N'None' AS [result];
-    ELSE SELECT N'Data / log file latency in the window' AS [section], q.* FROM (SELECT b.db AS [database], b.ftype AS file_type, b.reads - a.reads AS reads,
-                CAST((b.rstall - a.rstall) * 1.0 / NULLIF(b.reads - a.reads, 0) AS decimal(18, 1)) AS [avg read ms],
-                b.writes - a.writes AS writes, CAST((b.wstall - a.wstall) * 1.0 / NULLIF(b.writes - a.writes, 0) AS decimal(18, 1)) AS [avg write ms]
-         FROM #s_io AS b JOIN #s_io AS a ON a.db = b.db AND a.ftype = b.ftype AND a.n = 0
-         WHERE b.n = (SELECT MAX(n) FROM #s_time) AND b.reads >= a.reads AND b.writes >= a.writes AND (b.reads - a.reads) + (b.writes - a.writes) > 0) AS q
-         ORDER BY CASE WHEN ISNULL([avg read ms], 0) > ISNULL([avg write ms], 0) THEN [avg read ms] ELSE [avg write ms] END DESC;
-    -- Connection pool usage (sessions per application / host / login)
-    IF OBJECT_ID(N'tempdb..#s_sess') IS NULL OR OBJECT_ID(N'tempdb..#s_time') IS NULL
-         SELECT N'Connection pool usage (sessions per application / host / login)' AS [section], N'Not collected' AS [result];
-    ELSE IF NOT EXISTS (SELECT TOP (15) program, host, login, MAX(sessions) AS [peak sessions],
-                              CAST(SUM(sessions) * 1.0 / (SELECT COUNT(*) FROM #s_time) AS decimal(18, 1)) AS [avg sessions], MAX(active) AS [peak active]
-                       FROM #s_sess GROUP BY program, host, login ORDER BY MAX(sessions) DESC)
-         SELECT N'Connection pool usage (sessions per application / host / login)' AS [section], N'None' AS [result];
-    ELSE SELECT TOP (15) N'Connection pool usage (sessions per application / host / login)' AS [section], program, host, login, MAX(sessions) AS [peak sessions],
-                CAST(SUM(sessions) * 1.0 / (SELECT COUNT(*) FROM #s_time) AS decimal(18, 1)) AS [avg sessions], MAX(active) AS [peak active]
-         FROM #s_sess GROUP BY program, host, login ORDER BY MAX(sessions) DESC;
-    -- Always On during the window
-    IF OBJECT_ID(N'tempdb..#s_ag') IS NULL OR OBJECT_ID(N'tempdb..#s_pc') IS NULL
-         SELECT N'Always On during the window' AS [section], N'Not collected' AS [result];
-    ELSE IF NOT EXISTS (SELECT CASE WHEN EXISTS (SELECT 1 FROM #s_ag AS x WHERE x.ag_name = g.ag_name AND x.db = g.db AND x.replica = g.replica
-                                                              AND x.sync_state NOT IN (N'SYNCHRONIZED', N'SYNCHRONIZING', N'')) THEN 'CRITICAL' ELSE '' END AS status,
-                              g.ag_name, g.db AS [database], g.replica,
-                              (SELECT TOP (1) l.sync_state FROM #s_ag AS l WHERE l.ag_name = g.ag_name AND l.db = g.db AND l.replica = g.replica ORDER BY l.n DESC) AS [sync state (last)],
-                              STUFF((SELECT DISTINCT N', ' + x.sync_state FROM #s_ag AS x WHERE x.ag_name = g.ag_name AND x.db = g.db AND x.replica = g.replica FOR XML PATH('')), 1, 2, N'') AS [states seen],
-                              CAST(MAX(g.send_kb) / 1024.0 AS decimal(18, 1)) AS [max send queue MB], CAST(MAX(g.redo_kb) / 1024.0 AS decimal(18, 1)) AS [max redo queue MB],
-                              CAST((SELECT (MAX(CASE WHEN pc.ctr = N'Transaction Delay' THEN pc.val END) - MIN(CASE WHEN pc.ctr = N'Transaction Delay' THEN pc.val END)) * 1.0
-                                           / NULLIF(MAX(CASE WHEN pc.ctr = N'Mirrored Write Transactions/sec' THEN pc.val END) - MIN(CASE WHEN pc.ctr = N'Mirrored Write Transactions/sec' THEN pc.val END), 0)
-                                    FROM #s_pc AS pc WHERE pc.obj = N'Database Replica' AND pc.inst = g.db) AS decimal(18, 1)) AS [avg trans delay ms]
-                       FROM #s_ag AS g GROUP BY g.ag_name, g.db, g.replica)
-         SELECT N'Always On during the window' AS [section], N'None' AS [result];
-    ELSE SELECT N'Always On during the window' AS [section], CASE WHEN EXISTS (SELECT 1 FROM #s_ag AS x WHERE x.ag_name = g.ag_name AND x.db = g.db AND x.replica = g.replica
-                                                AND x.sync_state NOT IN (N'SYNCHRONIZED', N'SYNCHRONIZING', N'')) THEN 'CRITICAL' ELSE '' END AS status,
-                g.ag_name, g.db AS [database], g.replica,
-                (SELECT TOP (1) l.sync_state FROM #s_ag AS l WHERE l.ag_name = g.ag_name AND l.db = g.db AND l.replica = g.replica ORDER BY l.n DESC) AS [sync state (last)],
-                STUFF((SELECT DISTINCT N', ' + x.sync_state FROM #s_ag AS x WHERE x.ag_name = g.ag_name AND x.db = g.db AND x.replica = g.replica FOR XML PATH('')), 1, 2, N'') AS [states seen],
-                CAST(MAX(g.send_kb) / 1024.0 AS decimal(18, 1)) AS [max send queue MB], CAST(MAX(g.redo_kb) / 1024.0 AS decimal(18, 1)) AS [max redo queue MB],
-                CAST((SELECT (MAX(CASE WHEN pc.ctr = N'Transaction Delay' THEN pc.val END) - MIN(CASE WHEN pc.ctr = N'Transaction Delay' THEN pc.val END)) * 1.0
-                             / NULLIF(MAX(CASE WHEN pc.ctr = N'Mirrored Write Transactions/sec' THEN pc.val END) - MIN(CASE WHEN pc.ctr = N'Mirrored Write Transactions/sec' THEN pc.val END), 0)
-                      FROM #s_pc AS pc WHERE pc.obj = N'Database Replica' AND pc.inst = g.db) AS decimal(18, 1)) AS [avg trans delay ms]
-         FROM #s_ag AS g GROUP BY g.ag_name, g.db, g.replica
-         ORDER BY ag_name, [database], replica;
-    -- Listener connections
-    IF OBJECT_ID(N'tempdb..#s_lsn') IS NULL
-         SELECT N'Listener connections' AS [section], N'Not collected' AS [result];
-    ELSE IF NOT EXISTS (SELECT listener, ip, MIN(connections) AS [min conns], CAST(AVG(connections * 1.0) AS decimal(18, 1)) AS [avg conns], MAX(connections) AS [max conns]
-                       FROM #s_lsn GROUP BY listener, ip)
-         SELECT N'Listener connections' AS [section], N'None' AS [result];
-    ELSE SELECT N'Listener connections' AS [section], listener, ip, MIN(connections) AS [min conns], CAST(AVG(connections * 1.0) AS decimal(18, 1)) AS [avg conns], MAX(connections) AS [max conns]
-         FROM #s_lsn GROUP BY listener, ip
-         ORDER BY listener, ip;
-    -- Blocked process reports (XE)
-    IF OBJECT_ID(N'tempdb..#x_blocked') IS NULL
-         SELECT N'Blocked process reports (XE)' AS [section], N'Not collected' AS [result];
-    ELSE IF NOT EXISTS (SELECT TOP (50) * FROM #x_blocked ORDER BY blocked_s DESC)
-         SELECT N'Blocked process reports (XE)' AS [section], N'None' AS [result];
-    ELSE SELECT TOP (50) N'Blocked process reports (XE)' AS [section], * FROM #x_blocked ORDER BY blocked_s DESC;
-    -- Deadlocks
-    IF OBJECT_ID(N'tempdb..#x_dl') IS NULL
-         SELECT N'Deadlocks' AS [section], N'Not collected' AS [result];
-    ELSE IF NOT EXISTS (SELECT deadlock_no, event_time, processes FROM #x_dl)
-         SELECT N'Deadlocks' AS [section], N'None' AS [result];
-    ELSE SELECT N'Deadlocks' AS [section], deadlock_no, event_time, processes FROM #x_dl
-         ORDER BY deadlock_no;
-    -- Deadlock processes
-    IF OBJECT_ID(N'tempdb..#x_dlproc') IS NULL
-         SELECT N'Deadlock processes' AS [section], N'Not collected' AS [result];
-    ELSE IF NOT EXISTS (SELECT * FROM #x_dlproc)
-         SELECT N'Deadlock processes' AS [section], N'None' AS [result];
-    ELSE SELECT N'Deadlock processes' AS [section], * FROM #x_dlproc
-         ORDER BY deadlock_no, victim DESC;
-    -- Top 5 queries in the window by duration
-    IF OBJECT_ID(N'tempdb..#qtx') IS NULL
-         SELECT N'Top 5 queries in the window by duration' AS [section], N'Not collected' AS [result];
-    ELSE IF NOT EXISTS (SELECT db, object_name, CONVERT(nvarchar(20), query_hash, 1) AS query_hash, executions, total_duration_ms, avg_duration_ms, total_cpu_ms, total_logical_reads, query_text
-                       FROM #qtx WHERE rn_d <= 5)
-         SELECT N'Top 5 queries in the window by duration' AS [section], N'None' AS [result];
-    ELSE SELECT N'Top 5 queries in the window by duration' AS [section], db, object_name, CONVERT(nvarchar(20), query_hash, 1) AS query_hash, executions, total_duration_ms, avg_duration_ms, total_cpu_ms, total_logical_reads, query_text
-         FROM #qtx WHERE rn_d <= 5
-         ORDER BY rn_d;
-    -- Top 5 queries in the window by CPU
-    IF OBJECT_ID(N'tempdb..#qtx') IS NULL
-         SELECT N'Top 5 queries in the window by CPU' AS [section], N'Not collected' AS [result];
-    ELSE IF NOT EXISTS (SELECT db, object_name, CONVERT(nvarchar(20), query_hash, 1) AS query_hash, executions, total_cpu_ms, total_duration_ms, total_logical_reads, query_text
-                       FROM #qtx WHERE rn_c <= 5)
-         SELECT N'Top 5 queries in the window by CPU' AS [section], N'None' AS [result];
-    ELSE SELECT N'Top 5 queries in the window by CPU' AS [section], db, object_name, CONVERT(nvarchar(20), query_hash, 1) AS query_hash, executions, total_cpu_ms, total_duration_ms, total_logical_reads, query_text
-         FROM #qtx WHERE rn_c <= 5
-         ORDER BY rn_c;
-    -- Top 5 queries in the window by logical reads
-    IF OBJECT_ID(N'tempdb..#qtx') IS NULL
-         SELECT N'Top 5 queries in the window by logical reads' AS [section], N'Not collected' AS [result];
-    ELSE IF NOT EXISTS (SELECT db, object_name, CONVERT(nvarchar(20), query_hash, 1) AS query_hash, executions, total_logical_reads, total_duration_ms, total_cpu_ms, query_text
-                       FROM #qtx WHERE rn_r <= 5)
-         SELECT N'Top 5 queries in the window by logical reads' AS [section], N'None' AS [result];
-    ELSE SELECT N'Top 5 queries in the window by logical reads' AS [section], db, object_name, CONVERT(nvarchar(20), query_hash, 1) AS query_hash, executions, total_logical_reads, total_duration_ms, total_cpu_ms, query_text
-         FROM #qtx WHERE rn_r <= 5
-         ORDER BY rn_r;
-END;
-
-/*#############################################################################
-  RESULT
-#############################################################################*/
-DECLARE @r_tag varchar(10), @r_crit int, @r_warn int;
-SET @r_crit = @p_hCrit + @p_pCrit; SET @r_warn = @p_hWarn + @p_pWarn;
-SET @r_tag = CASE WHEN @r_crit > 0 THEN 'CRITICAL' WHEN @r_warn > 0 THEN 'WARNING' ELSE 'OK' END;
-SELECT N'RESULT' AS [section], @@SERVERNAME AS instance, @r_tag AS status,
-       CAST(@r_crit AS nvarchar(10)) + N' critical, ' + CAST(@r_warn AS nvarchar(10)) + N' warning(s)' AS outcome, @rp_roles AS availability_groups,
-       @p_runStart AS run_start, GETDATE() AS run_end;
-
-END TRY
-BEGIN CATCH
-    SET @p_err = ERROR_MESSAGE() + N' (line ' + CAST(ERROR_LINE() AS nvarchar(10)) + N')';
-    -- make sure the server is put back even when the check fails
-    BEGIN TRY
-        IF EXISTS (SELECT 1 FROM sys.server_event_sessions WHERE name = N'DBA_PerfCheckJob') DROP EVENT SESSION DBA_PerfCheckJob ON SERVER;
-        IF EXISTS (SELECT 1 FROM #DBA_PerfCheck_State WHERE id = 1)
-        BEGIN
-            DECLARE @c_orig int = (SELECT orig_threshold FROM #DBA_PerfCheck_State WHERE id = 1),
-                    @c_adv int = (SELECT CAST(value_in_use AS int) FROM sys.configurations WHERE name = N'show advanced options');
-            IF @c_adv = 0 BEGIN EXEC sys.sp_configure N'show advanced options', 1; RECONFIGURE; END;
-            EXEC sys.sp_configure N'blocked process threshold (s)', @c_orig; RECONFIGURE;
-            IF @c_adv = 0 BEGIN EXEC sys.sp_configure N'show advanced options', 0; RECONFIGURE; END;
-            DELETE #DBA_PerfCheck_State WHERE id = 1;
-        END;
-    END TRY
-    BEGIN CATCH
-    END CATCH;
-    RAISERROR(N'Health & performance check failed: %s', 16, 1, @p_err);
-END CATCH;
-
-DROP TABLE IF EXISTS #DBA_PerfCheck_State,
-                     #agdb, #agr, #bi_svc, #bk, #cluster, #db,
-                     #disk, #el, #errlog, #inst, #issues, #iv,
-                     #iv0, #pcd, #pdb, #pissues, #psum, #pwaits,
-                     #qraw, #qstart, #qtop, #qtx, #rp_ag, #rp_sdb,
-                     #rp_sls, #s_ag, #s_blk, #s_grant, #s_head, #s_io,
-                     #s_lsn, #s_pc, #s_prob, #s_sess, #s_tdb, #s_tdbs,
-                     #s_time, #s_waits, #svc, #svcstate, #vitals, #x_blocked,
-                     #x_dl, #x_dlproc, #xe;
+
+-- Instance
+SELECT N'Instance' AS [section],
+       @@SERVERNAME                                        AS server_name,
+       SERVERPROPERTY('ComputerNamePhysicalNetBIOS')       AS active_node,
+       SERVERPROPERTY('Edition')                           AS edition,
+       SERVERPROPERTY('ProductVersion')                    AS build,
+       SERVERPROPERTY('ProductLevel')                      AS product_level,
+       SERVERPROPERTY('ProductUpdateLevel')                AS cumulative_update,
+       SERVERPROPERTY('Collation')                         AS collation,
+       SERVERPROPERTY('IsClustered')                       AS is_fci,
+       SERVERPROPERTY('IsHadrEnabled')                     AS always_on_enabled,
+       i.sqlserver_start_time                              AS sql_started,
+       DATEDIFF(HOUR, i.sqlserver_start_time, GETDATE())   AS sql_uptime_hours,
+       i.cpu_count                                         AS logical_cpus,
+       i.physical_memory_kb / 1024                         AS physical_memory_mb
+FROM sys.dm_os_sys_info AS i;
+
+-- SQL Server services
+SELECT N'SQL Server services' AS [section], servicename, status_desc, startup_type_desc, service_account, last_startup_time
+FROM sys.dm_server_services
+ORDER BY servicename;
+
+-- Memory
+SELECT N'Memory' AS [section],
+       (SELECT cntr_value / 1024 FROM sys.dm_os_performance_counters WHERE counter_name = N'Target Server Memory (KB)' AND object_name LIKE N'%Memory Manager%') AS target_server_mb,
+       (SELECT cntr_value / 1024 FROM sys.dm_os_performance_counters WHERE counter_name = N'Total Server Memory (KB)'  AND object_name LIKE N'%Memory Manager%') AS total_server_mb,
+       (SELECT cntr_value FROM sys.dm_os_performance_counters WHERE counter_name = N'Memory Grants Pending' AND object_name LIKE N'%Memory Manager%')           AS memory_grants_pending,
+       (SELECT cntr_value FROM sys.dm_os_performance_counters WHERE counter_name = N'Page life expectancy' AND object_name LIKE N'%Buffer Manager%')            AS page_life_expectancy_s,
+       pm.physical_memory_in_use_kb / 1024 AS sql_memory_in_use_mb,
+       sm.available_physical_memory_kb / 1024 AS os_available_mb,
+       sm.system_memory_state_desc
+FROM sys.dm_os_process_memory AS pm
+CROSS JOIN sys.dm_os_sys_memory AS sm;
+
+-- CPU, last 10 minutes (one row per minute)
+SELECT TOP (10) N'CPU (last 10 min)' AS [section],
+       DATEADD(ms, -1 * (si.ms_ticks - rb.[timestamp]), GETDATE()) AS sample_time,
+       rb.record.value('(./Record/SchedulerMonitorEvent/SystemHealth/ProcessUtilization)[1]', 'int') AS sql_cpu_pct,
+       100 - rb.record.value('(./Record/SchedulerMonitorEvent/SystemHealth/SystemIdle)[1]', 'int')
+           - rb.record.value('(./Record/SchedulerMonitorEvent/SystemHealth/ProcessUtilization)[1]', 'int') AS other_cpu_pct
+FROM (SELECT [timestamp], CONVERT(xml, record) AS record
+      FROM sys.dm_os_ring_buffers
+      WHERE ring_buffer_type = N'RING_BUFFER_SCHEDULER_MONITOR' AND record LIKE N'%<SystemHealth>%') AS rb
+CROSS JOIN sys.dm_os_sys_info AS si
+ORDER BY rb.[timestamp] DESC;
+
+-- Databases & backups (backups from this instance's msdb only)
+SELECT N'Databases & backups' AS [section],
+       d.name, d.state_desc, d.user_access_desc, d.recovery_model_desc, d.compatibility_level,
+       SUSER_SNAME(d.owner_sid) AS owner_name, sz.size_mb, lu.cntr_value AS log_used_pct, d.log_reuse_wait_desc,
+       ag.name AS ag_name, rs.role_desc AS ag_role, drs.synchronization_state_desc AS ag_sync_state,
+       bk.last_full, bk.last_diff, bk.last_log
+FROM sys.databases AS d
+OUTER APPLY (SELECT SUM(CAST(mf.size AS bigint)) * 8 / 1024 AS size_mb FROM sys.master_files AS mf WHERE mf.database_id = d.database_id) AS sz
+LEFT JOIN sys.dm_os_performance_counters AS lu
+       ON lu.object_name LIKE N'%:Databases%' AND lu.counter_name = N'Percent Log Used'
+      AND RTRIM(lu.instance_name) COLLATE DATABASE_DEFAULT = d.name COLLATE DATABASE_DEFAULT
+LEFT JOIN sys.availability_replicas AS ar ON ar.replica_id = d.replica_id
+LEFT JOIN sys.availability_groups AS ag ON ag.group_id = ar.group_id
+LEFT JOIN sys.dm_hadr_availability_replica_states AS rs ON rs.replica_id = d.replica_id
+LEFT JOIN sys.dm_hadr_database_replica_states AS drs ON drs.database_id = d.database_id AND drs.is_local = 1
+OUTER APPLY (SELECT MAX(CASE WHEN b.type = 'D' THEN b.backup_finish_date END) AS last_full,
+                    MAX(CASE WHEN b.type = 'I' THEN b.backup_finish_date END) AS last_diff,
+                    MAX(CASE WHEN b.type = 'L' THEN b.backup_finish_date END) AS last_log
+             FROM msdb.dbo.backupset AS b
+             WHERE b.database_name COLLATE DATABASE_DEFAULT = d.name COLLATE DATABASE_DEFAULT) AS bk
+ORDER BY d.database_id;
+
+-- Always On - replicas
+SELECT N'Always On - replicas' AS [section],
+       ag.name AS ag_name, ar.replica_server_name, gs.primary_replica, rs.role_desc,
+       ar.availability_mode_desc, ar.failover_mode_desc, rs.connected_state_desc, rs.synchronization_health_desc,
+       ar.secondary_role_allow_connections_desc, ar.endpoint_url, ar.backup_priority
+FROM sys.availability_groups AS ag
+JOIN sys.availability_replicas AS ar ON ar.group_id = ag.group_id
+LEFT JOIN sys.dm_hadr_availability_replica_states AS rs ON rs.replica_id = ar.replica_id
+LEFT JOIN sys.dm_hadr_availability_group_states AS gs ON gs.group_id = ag.group_id
+ORDER BY ag.name, ar.replica_server_name;
+
+-- Always On - listeners
+SELECT N'Always On - listeners' AS [section],
+       ag.name AS ag_name, l.dns_name AS listener, l.port, ip.ip_address, ip.ip_subnet_mask,
+       CASE ip.is_dhcp WHEN 1 THEN N'DHCP' ELSE N'Static' END AS ip_type, ip.state_desc AS ip_state
+FROM sys.availability_group_listeners AS l
+JOIN sys.availability_groups AS ag ON ag.group_id = l.group_id
+LEFT JOIN sys.availability_group_listener_ip_addresses AS ip ON ip.listener_id = l.listener_id
+ORDER BY ag.name, l.dns_name;
+
+-- Always On - databases per replica (queues in KB)
+SELECT N'Always On - databases' AS [section],
+       ag.name AS ag_name, adc.database_name, ar.replica_server_name, drs.is_primary_replica,
+       drs.synchronization_state_desc, drs.synchronization_health_desc, drs.is_suspended,
+       drs.log_send_queue_size AS send_queue_kb, drs.redo_queue_size AS redo_queue_kb, drs.last_commit_time
+FROM sys.dm_hadr_database_replica_states AS drs
+JOIN sys.availability_replicas AS ar ON ar.replica_id = drs.replica_id
+JOIN sys.availability_groups AS ag ON ag.group_id = drs.group_id
+LEFT JOIN sys.availability_databases_cluster AS adc ON adc.group_id = drs.group_id AND adc.group_database_id = drs.group_database_id
+ORDER BY ag.name, adc.database_name, ar.replica_server_name;
+
+-- Cluster & quorum
+SELECT N'Cluster & quorum' AS [section],
+       c.cluster_name, c.quorum_type_desc, c.quorum_state_desc,
+       m.member_name, m.member_type_desc, m.member_state_desc, m.number_of_quorum_votes
+FROM sys.dm_hadr_cluster_members AS m
+CROSS JOIN sys.dm_hadr_cluster AS c
+ORDER BY m.member_name;
+
+-- Disk space (volumes holding database files)
+SELECT DISTINCT N'Disk space' AS [section],
+       vs.volume_mount_point, vs.logical_volume_name,
+       CAST(vs.total_bytes / 1073741824.0 AS decimal(10, 1)) AS total_gb,
+       CAST(vs.available_bytes / 1073741824.0 AS decimal(10, 1)) AS free_gb,
+       CAST(vs.available_bytes * 100.0 / vs.total_bytes AS decimal(5, 1)) AS free_pct
+FROM sys.master_files AS f
+CROSS APPLY sys.dm_os_volume_stats(f.database_id, f.file_id) AS vs
+ORDER BY free_pct;
+
+-- Error log: current log, lines containing 'error' (xp_readerrorlog is undocumented but standard)
+EXEC sys.xp_readerrorlog 0, 1, N'error';
+
+-- sp_configure: key settings and pending changes
+SELECT N'sp_configure' AS [section], name, value_in_use, value AS configured
+FROM sys.configurations
+WHERE CAST(value AS sql_variant) <> CAST(value_in_use AS sql_variant)
+   OR name IN (N'max server memory (MB)', N'min server memory (MB)', N'max degree of parallelism', N'cost threshold for parallelism',
+               N'optimize for ad hoc workloads', N'backup compression default', N'remote admin connections', N'Database Mail XPs',
+               N'xp_cmdshell', N'clr enabled', N'blocked process threshold (s)')
+ORDER BY name;
+
+-- Linked servers, endpoints, certificates, XE sessions
+SELECT N'Linked servers' AS [section], name, product, provider, data_source FROM sys.servers WHERE is_linked = 1 ORDER BY name;
+
+SELECT N'Endpoints' AS [section], e.name, e.type_desc, e.state_desc, t.port
+FROM sys.endpoints AS e LEFT JOIN sys.tcp_endpoints AS t ON t.endpoint_id = e.endpoint_id
+WHERE e.endpoint_id > 5 ORDER BY e.name;
+
+SELECT N'Certificates' AS [section], name, expiry_date FROM master.sys.certificates WHERE name NOT LIKE N'##%' ORDER BY expiry_date;
+
+SELECT N'XE sessions' AS [section], s.name, CASE WHEN r.name IS NULL THEN N'stopped' ELSE N'running' END AS state
+FROM sys.server_event_sessions AS s LEFT JOIN sys.dm_xe_sessions AS r ON r.name = s.name
+ORDER BY s.name;
+
+/*-----------------------------------------------------------------------------
+  PERFORMANCE
+-----------------------------------------------------------------------------*/
+-- Blocked sessions (now)
+SELECT N'Blocked sessions' AS [section],
+       r.session_id, r.blocking_session_id, r.wait_type, r.wait_time / 1000 AS wait_s, r.wait_resource,
+       DB_NAME(r.database_id) AS db, s.login_name, s.host_name, s.program_name, r.command, t.text AS sql_text
+FROM sys.dm_exec_requests AS r
+JOIN sys.dm_exec_sessions AS s ON s.session_id = r.session_id
+OUTER APPLY sys.dm_exec_sql_text(r.sql_handle) AS t
+WHERE r.blocking_session_id <> 0
+ORDER BY r.wait_time DESC;
+
+-- Head blockers (blocking others, not blocked themselves)
+SELECT N'Head blockers' AS [section],
+       s.session_id, s.login_name, s.host_name, s.program_name, s.status, s.open_transaction_count, t.text AS last_sql_text
+FROM sys.dm_exec_sessions AS s
+LEFT JOIN sys.dm_exec_connections AS c ON c.session_id = s.session_id
+OUTER APPLY sys.dm_exec_sql_text(c.most_recent_sql_handle) AS t
+WHERE s.session_id IN (SELECT blocking_session_id FROM sys.dm_exec_requests WHERE blocking_session_id <> 0)
+  AND s.session_id NOT IN (SELECT session_id FROM sys.dm_exec_requests WHERE blocking_session_id <> 0);
+
+-- Active user requests (now), longest first
+SELECT N'Active requests' AS [section],
+       r.session_id, r.status, r.command, DB_NAME(r.database_id) AS db, s.login_name, s.host_name, s.program_name,
+       r.start_time, DATEDIFF(SECOND, r.start_time, GETDATE()) AS elapsed_s, r.cpu_time AS cpu_ms, r.logical_reads, r.writes,
+       r.wait_type, r.wait_time AS wait_ms, r.blocking_session_id, r.granted_query_memory * 8 / 1024 AS granted_mb,
+       SUBSTRING(t.text, r.statement_start_offset / 2 + 1,
+                 (CASE r.statement_end_offset WHEN -1 THEN DATALENGTH(t.text) ELSE r.statement_end_offset END - r.statement_start_offset) / 2 + 1) AS statement
+FROM sys.dm_exec_requests AS r
+JOIN sys.dm_exec_sessions AS s ON s.session_id = r.session_id AND s.is_user_process = 1
+OUTER APPLY sys.dm_exec_sql_text(r.sql_handle) AS t
+WHERE r.session_id <> @@SPID
+ORDER BY elapsed_s DESC;
+
+-- Memory grants (now)
+SELECT N'Memory grants' AS [section],
+       g.session_id, s.login_name, s.program_name,
+       CASE WHEN g.grant_time IS NULL THEN N'WAITING' ELSE N'GRANTED' END AS grant_state,
+       g.requested_memory_kb / 1024 AS requested_mb, g.granted_memory_kb / 1024 AS granted_mb, g.used_memory_kb / 1024 AS used_mb,
+       g.wait_time_ms, g.dop, t.text AS sql_text
+FROM sys.dm_exec_query_memory_grants AS g
+JOIN sys.dm_exec_sessions AS s ON s.session_id = g.session_id
+OUTER APPLY sys.dm_exec_sql_text(g.sql_handle) AS t
+ORDER BY g.requested_memory_kb DESC;
+
+-- TempDB: space use and top 5 sessions
+SELECT N'TempDB space' AS [section],
+       SUM(unallocated_extent_page_count) * 8 / 1024   AS free_mb,
+       SUM(user_object_reserved_page_count) * 8 / 1024  AS user_objects_mb,
+       SUM(internal_object_reserved_page_count) * 8 / 1024 AS internal_objects_mb,
+       SUM(version_store_reserved_page_count) * 8 / 1024 AS version_store_mb
+FROM tempdb.sys.dm_db_file_space_usage;
+
+SELECT TOP (5) N'TempDB users' AS [section],
+       u.session_id, s.login_name, s.host_name, s.program_name,
+       (u.user_objects_alloc_page_count - u.user_objects_dealloc_page_count) * 8 / 1024 AS user_objects_mb,
+       (u.internal_objects_alloc_page_count - u.internal_objects_dealloc_page_count) * 8 / 1024 AS internal_objects_mb
+FROM sys.dm_db_session_space_usage AS u
+JOIN sys.dm_exec_sessions AS s ON s.session_id = u.session_id AND s.is_user_process = 1
+ORDER BY (u.user_objects_alloc_page_count - u.user_objects_dealloc_page_count)
+       + (u.internal_objects_alloc_page_count - u.internal_objects_dealloc_page_count) DESC;
+
+-- Connections per application / host / login (now)
+SELECT N'Connections' AS [section], program_name, host_name, login_name,
+       COUNT(*) AS sessions, SUM(CASE WHEN status = N'running' THEN 1 ELSE 0 END) AS running
+FROM sys.dm_exec_sessions
+WHERE is_user_process = 1
+GROUP BY program_name, host_name, login_name
+ORDER BY sessions DESC;
+
+-- Connections per IP / port the clients connected to (listener IPs show here)
+SELECT N'Connections per local IP' AS [section], local_net_address, local_tcp_port, COUNT(*) AS connections
+FROM sys.dm_exec_connections
+GROUP BY local_net_address, local_tcp_port
+ORDER BY connections DESC;
+
+-- Top 10 waits since SQL Server started (common idle waits left out)
+SELECT TOP (10) N'Top waits (since startup)' AS [section],
+       wait_type, wait_time_ms / 1000 AS wait_s, waiting_tasks_count,
+       CAST(wait_time_ms * 1.0 / NULLIF(waiting_tasks_count, 0) AS decimal(18, 1)) AS avg_wait_ms,
+       CAST(100.0 * wait_time_ms / SUM(wait_time_ms) OVER () AS decimal(5, 1)) AS pct
+FROM sys.dm_os_wait_stats
+WHERE wait_time_ms > 0
+  AND wait_type NOT IN (N'BROKER_EVENTHANDLER', N'BROKER_RECEIVE_WAITFOR', N'BROKER_TASK_STOP', N'BROKER_TO_FLUSH', N'BROKER_TRANSMITTER',
+        N'CHECKPOINT_QUEUE', N'CLR_AUTO_EVENT', N'CLR_MANUAL_EVENT', N'CLR_SEMAPHORE', N'DIRTY_PAGE_POLL', N'DISPATCHER_QUEUE_SEMAPHORE',
+        N'FT_IFTS_SCHEDULER_IDLE_WAIT', N'FT_IFTSHC_MUTEX', N'HADR_CLUSAPI_CALL', N'HADR_FILESTREAM_IOMGR_IOCOMPLETION', N'HADR_LOGCAPTURE_WAIT',
+        N'HADR_NOTIFICATION_DEQUEUE', N'HADR_TIMER_TASK', N'HADR_WORK_QUEUE', N'LAZYWRITER_SLEEP', N'LOGMGR_QUEUE', N'ONDEMAND_TASK_QUEUE',
+        N'PARALLEL_REDO_DRAIN_WORKER', N'PARALLEL_REDO_LOG_CACHE', N'PARALLEL_REDO_TRAN_LIST', N'PARALLEL_REDO_WORKER_SYNC', N'PARALLEL_REDO_WORKER_WAIT_WORK',
+        N'PREEMPTIVE_XE_GETTARGETSTATE', N'PWAIT_ALL_COMPONENTS_INITIALIZED', N'PWAIT_DIRECTLOGCONSUMER_GETNEXT', N'QDS_ASYNC_QUEUE',
+        N'QDS_CLEANUP_STALE_QUERIES_TASK_MAIN_LOOP_SLEEP', N'QDS_PERSIST_TASK_MAIN_LOOP_SLEEP', N'QDS_SHUTDOWN_QUEUE', N'REDO_THREAD_PENDING_WORK',
+        N'REQUEST_FOR_DEADLOCK_SEARCH', N'RESOURCE_QUEUE', N'SERVER_IDLE_CHECK', N'SLEEP_BPOOL_FLUSH', N'SLEEP_DBSTARTUP', N'SLEEP_DCOMSTARTUP',
+        N'SLEEP_MASTERDBREADY', N'SLEEP_MASTERMDREADY', N'SLEEP_MASTERUPGRADED', N'SLEEP_MSDBSTARTUP', N'SLEEP_SYSTEMTASK', N'SLEEP_TASK',
+        N'SLEEP_TEMPDBSTARTUP', N'SNI_HTTP_ACCEPT', N'SOS_WORK_DISPATCHER', N'SP_SERVER_DIAGNOSTICS_SLEEP', N'SQLTRACE_BUFFER_FLUSH',
+        N'SQLTRACE_INCREMENTAL_FLUSH_SLEEP', N'WAIT_FOR_RESULTS', N'WAITFOR', N'WAITFOR_TASKSHUTDOWN', N'WAIT_XTP_HOST_WAIT',
+        N'WAIT_XTP_OFFLINE_CKPT_NEW_LOG', N'WAIT_XTP_CKPT_CLOSE', N'XE_DISPATCHER_JOIN', N'XE_DISPATCHER_WAIT', N'XE_TIMER_EVENT', N'XE_LIVE_TARGET_TVF')
+ORDER BY wait_time_ms DESC;
+
+-- Data / log file latency since SQL Server started
+SELECT N'File latency (since startup)' AS [section],
+       DB_NAME(vfs.database_id) AS db, mf.type_desc AS file_type, mf.physical_name,
+       vfs.num_of_reads, CAST(vfs.io_stall_read_ms * 1.0 / NULLIF(vfs.num_of_reads, 0) AS decimal(18, 1)) AS avg_read_ms,
+       vfs.num_of_writes, CAST(vfs.io_stall_write_ms * 1.0 / NULLIF(vfs.num_of_writes, 0) AS decimal(18, 1)) AS avg_write_ms
+FROM sys.dm_io_virtual_file_stats(NULL, NULL) AS vfs
+JOIN sys.master_files AS mf ON mf.database_id = vfs.database_id AND mf.file_id = vfs.file_id
+ORDER BY avg_read_ms DESC;
+
+-- Top 5 queries in the plan cache: by CPU, by duration, by logical reads
+SELECT TOP (5) N'Top 5 queries by CPU' AS [section],
+       DB_NAME(t.dbid) AS db, qs.execution_count, qs.total_worker_time / 1000 AS total_cpu_ms, qs.total_elapsed_time / 1000 AS total_duration_ms,
+       qs.total_logical_reads, qs.last_execution_time,
+       SUBSTRING(t.text, qs.statement_start_offset / 2 + 1,
+                 (CASE qs.statement_end_offset WHEN -1 THEN DATALENGTH(t.text) ELSE qs.statement_end_offset END - qs.statement_start_offset) / 2 + 1) AS statement
+FROM sys.dm_exec_query_stats AS qs
+CROSS APPLY sys.dm_exec_sql_text(qs.sql_handle) AS t
+ORDER BY qs.total_worker_time DESC;
+
+SELECT TOP (5) N'Top 5 queries by duration' AS [section],
+       DB_NAME(t.dbid) AS db, qs.execution_count, qs.total_elapsed_time / 1000 AS total_duration_ms, qs.total_worker_time / 1000 AS total_cpu_ms,
+       qs.total_logical_reads, qs.last_execution_time,
+       SUBSTRING(t.text, qs.statement_start_offset / 2 + 1,
+                 (CASE qs.statement_end_offset WHEN -1 THEN DATALENGTH(t.text) ELSE qs.statement_end_offset END - qs.statement_start_offset) / 2 + 1) AS statement
+FROM sys.dm_exec_query_stats AS qs
+CROSS APPLY sys.dm_exec_sql_text(qs.sql_handle) AS t
+ORDER BY qs.total_elapsed_time DESC;
+
+SELECT TOP (5) N'Top 5 queries by logical reads' AS [section],
+       DB_NAME(t.dbid) AS db, qs.execution_count, qs.total_logical_reads, qs.total_elapsed_time / 1000 AS total_duration_ms, qs.total_worker_time / 1000 AS total_cpu_ms,
+       qs.last_execution_time,
+       SUBSTRING(t.text, qs.statement_start_offset / 2 + 1,
+                 (CASE qs.statement_end_offset WHEN -1 THEN DATALENGTH(t.text) ELSE qs.statement_end_offset END - qs.statement_start_offset) / 2 + 1) AS statement
+FROM sys.dm_exec_query_stats AS qs
+CROSS APPLY sys.dm_exec_sql_text(qs.sql_handle) AS t
+ORDER BY qs.total_logical_reads DESC;
+
+-- Deadlocks recorded by the built-in system_health session (latest 10; time is UTC)
+SELECT TOP (10) N'Deadlocks (system_health)' AS [section],
+       x.value('(event/@timestamp)[1]', 'datetime2(0)') AS event_time_utc,
+       x.value('count(event/data/value/deadlock/process-list/process)', 'int') AS processes
+FROM (SELECT CAST(event_data AS xml) AS x
+      FROM sys.fn_xe_file_target_read_file(N'system_health*.xel', NULL, NULL, NULL)
+      WHERE object_name = N'xml_deadlock_report') AS d
+ORDER BY event_time_utc DESC;
+
+-- Throughput: counters sampled over 10 seconds (the only part that waits)
+DROP TABLE IF EXISTS #pc;
+SELECT RTRIM(counter_name) AS counter_name, cntr_value
+INTO #pc
+FROM sys.dm_os_performance_counters
+WHERE (counter_name IN (N'Batch Requests/sec', N'SQL Compilations/sec', N'SQL Re-Compilations/sec') AND object_name LIKE N'%SQL Statistics%')
+   OR (counter_name IN (N'Lock Waits/sec', N'Lock Timeouts (timeout > 0)/sec', N'Number of Deadlocks/sec') AND object_name LIKE N'%:Locks%' AND instance_name = N'_Total')
+   OR (counter_name = N'Transactions/sec' AND object_name LIKE N'%:Databases%' AND instance_name = N'_Total');
+
+WAITFOR DELAY '00:00:10';
+
+SELECT N'Throughput (10 s sample)' AS [section], p.counter_name,
+       CAST((c.cntr_value - p.cntr_value) / 10.0 AS decimal(18, 1)) AS per_second
+FROM #pc AS p
+JOIN sys.dm_os_performance_counters AS c
+  ON RTRIM(c.counter_name) = p.counter_name
+ AND (   (c.object_name LIKE N'%SQL Statistics%' AND p.counter_name IN (N'Batch Requests/sec', N'SQL Compilations/sec', N'SQL Re-Compilations/sec'))
+      OR (c.object_name LIKE N'%:Locks%'      AND c.instance_name = N'_Total' AND p.counter_name IN (N'Lock Waits/sec', N'Lock Timeouts (timeout > 0)/sec', N'Number of Deadlocks/sec'))
+      OR (c.object_name LIKE N'%:Databases%'  AND c.instance_name = N'_Total' AND p.counter_name = N'Transactions/sec'))
+ORDER BY p.counter_name;
+
+DROP TABLE IF EXISTS #pc;
