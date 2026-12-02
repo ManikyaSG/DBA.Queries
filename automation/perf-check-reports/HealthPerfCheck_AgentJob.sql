@@ -136,6 +136,20 @@ BEGIN
     DECLARE @sql nvarchar(max) = CAST(N'SET NOCOUNT ON; SET QUOTED_IDENTIFIER ON; SET ANSI_NULLS ON; SET ANSI_WARNINGS ON; SET ARITHABORT ON;
 SELECT ROW_NUMBER() OVER (ORDER BY {ORDER}) AS _rn, q.* INTO #r FROM ({QUERY}) AS q;
 DECLARE @n int = @@ROWCOUNT;
+-- SSMS grid mode (HealthPerfCheck_SSMS.sql creates #DBA_PerfCheck_Grid): every table also comes back as a result grid
+IF OBJECT_ID(N''tempdb..#DBA_PerfCheck_Grid'') IS NOT NULL AND @title NOT LIKE N''% - top 10 (all rows in the full report)''
+BEGIN
+    IF @n = 0
+        SELECT @title AS [section], N''None'' AS [result];
+    ELSE
+    BEGIN
+        DECLARE @gcols nvarchar(max) = STUFF((SELECT N'', '' + QUOTENAME(name) FROM tempdb.sys.columns
+                                              WHERE object_id = OBJECT_ID(N''tempdb..#r'') AND name NOT LIKE N''[_]%'' ORDER BY column_id
+                                              FOR XML PATH(''''), TYPE).value(''.'', ''nvarchar(max)''), 1, 2, N'''');
+        DECLARE @gsql nvarchar(max) = N''SELECT @t AS [section], '' + @gcols + N'' FROM #r ORDER BY _rn;'';
+        EXEC sys.sp_executesql @gsql, N''@t nvarchar(400)'', @title;
+    END;
+END;
 IF @n = 0
 BEGIN
     SET @html = CASE WHEN @skip = 1 THEN N'''' ELSE N''<h3>'' + dbo.fn_DBA_Html(@title) + N'' (0)</h3><div style="color:#2e7d32">None</div>'' END;
@@ -267,6 +281,8 @@ BEGIN
     IF @rp_run IS NOT NULL
         UPDATE dbo.DBA_PerfCheck_Report SET status = 'SKIPPED', run_end = GETDATE() WHERE run_id = @rp_run;
     PRINT N'Skipped: ' + @@SERVERNAME + N' is SECONDARY for every availability group (' + @rp_roles + N'). The primary replica reports them.';
+    IF OBJECT_ID('tempdb..#DBA_PerfCheck_Grid') IS NOT NULL
+        SELECT N'RESULT' AS [section], @@SERVERNAME AS instance, 'SKIPPED' AS status, N'SECONDARY for every availability group - the primary replica reports them' AS outcome, @rp_roles AS availability_groups;
     RETURN;
 END;
 
@@ -1461,6 +1477,13 @@ IF @rp_run IS NOT NULL
 IF @SendEmail = 0 AND @SaveToTable = 1
 BEGIN
     PRINT N'Saved in ' + DB_NAME() + N'.dbo.DBA_PerfCheck_Report, run_id ' + CAST(@rp_run AS nvarchar(20)) + N' (' + @r_tag + N').';
+    RETURN;
+END;
+IF @SendEmail = 0 AND OBJECT_ID('tempdb..#DBA_PerfCheck_Grid') IS NOT NULL
+BEGIN
+    SELECT N'RESULT' AS [section], @@SERVERNAME AS instance, @r_tag AS status,
+           CAST(@r_crit AS nvarchar(10)) + N' critical, ' + CAST(@r_warn AS nvarchar(10)) + N' warning(s)' AS outcome, @rp_roles AS availability_groups,
+           @p_runStart AS run_start, GETDATE() AS run_end;
     RETURN;
 END;
 IF @SendEmail = 0
