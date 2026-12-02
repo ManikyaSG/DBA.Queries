@@ -5,6 +5,7 @@
            Every report section comes back as a result grid, in report order;
            the first column of each grid names the section. The last grid
            (RESULT) is the instance's status: OK / WARNING / CRITICAL / SKIPPED.
+           No email code and no save-to-table code: it only reads and returns grids.
 
  How     : the script creates TEMPORARY procedures (#usp_...) in your session,
            runs them and drops them. Nothing is created in any database, nothing
@@ -65,10 +66,6 @@ END;
 GO
 -- The check itself: HealthPerfCheck_AgentJob.sql PART 1, dbo.usp_DBA_HealthPerfCheck, as a temporary procedure
 CREATE PROCEDURE #usp_DBA_HealthPerfCheck
-    @Recipients          nvarchar(max)  = NULL,       -- ; separated. Required when @SendEmail = 1
-    @CopyRecipients      nvarchar(max)  = NULL,
-    @MailProfile         sysname        = NULL,       -- NULL = default public profile, else the first profile
-    @FromAddress         nvarchar(256)  = NULL,       -- NULL = the profile account's address
     @Label               nvarchar(50)   = N'SCHEDULED',
     @SampleSec           int            = 30,         -- seconds between samples
     @DurationMin         int            = 5,          -- length of the performance window
@@ -84,11 +81,8 @@ CREATE PROCEDURE #usp_DBA_HealthPerfCheck
     @AgSendQueueMB       int            = 100,
     @NoHealth            bit            = 0,          -- 1 = performance window only
     @NoPerf              bit            = 0,          -- 1 = health check only
-    @SendEmail           bit            = 1,          -- 0 = no email (with @SaveToTable = 0: the report as a result set, for testing)
-    @SaveToTable         bit            = 0,          -- 1 = save the result in dbo.DBA_PerfCheck_Report (read by Collect-PerfCheckReports.ps1)
     @PrimaryOnly         bit            = 0,          -- 1 = SECONDARY for every AG: save a SKIPPED row and stop;
                                                       --     otherwise show only the AGs / databases this instance is primary for
-    @KeepDays            int            = 30,         -- rows older than this are deleted from dbo.DBA_PerfCheck_Report
     @HideDatabase        sysname        = NULL,       -- NULL = this procedure's database (DBAdmin): shown in the database list only,
                                                       --        no warnings, left out of every other section (sessions, I/O, top queries)
     @IgnoreEmptyAgs      bit            = 1           -- 1 = availability groups with no databases are left out (their replicas
@@ -104,11 +98,6 @@ DECLARE @p_runStart datetime = GETDATE(), @p_err nvarchar(4000) = NULL, @p_notes
         @p_hFull nvarchar(max) = N'', @p_hShort nvarchar(max) = N'', @p_pFull nvarchar(max) = N'', @p_pShort nvarchar(max) = N'', @p_pMid nvarchar(max) = N'',
         @p_part nvarchar(max), @p_hCrit int = 0, @p_hWarn int = 0, @p_pCrit int = 0, @p_pWarn int = 0, @p_intervals int = 0;
 
-IF @SendEmail = 1 AND NULLIF(LTRIM(@Recipients), N'') IS NULL
-BEGIN
-    RAISERROR(N'@Recipients is required when @SendEmail = 1.', 16, 1);
-    RETURN;
-END;
 IF @SampleSec < 5 SET @SampleSec = 5;
 SET @HideDatabase = ISNULL(@HideDatabase, DB_NAME());
 
@@ -138,20 +127,10 @@ SET @rp_roles = ISNULL(STUFF((SELECT N'; ' + r.role_desc + N': '
                               FROM (SELECT DISTINCT role_desc FROM #rp_ag) AS r ORDER BY r.role_desc FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)'), 1, 2, N''), N'no availability group');
 IF @PrimaryOnly = 0 BEGIN DELETE #rp_sdb; DELETE #rp_sls; END;   -- no filtering
 
-IF @SaveToTable = 1
-BEGIN
-    DELETE dbo.DBA_PerfCheck_Report WHERE run_start < DATEADD(DAY, -@KeepDays, GETDATE());
-    INSERT dbo.DBA_PerfCheck_Report (instance_name, vm_name, label, run_start, status, ag_roles)
-    VALUES (@@SERVERNAME, ISNULL(@rp_vm, CAST(SERVERPROPERTY('MachineName') AS sysname)), @Label, @p_runStart, 'RUNNING', LEFT(@rp_roles, 2000));
-    SET @rp_run = SCOPE_IDENTITY();
-END;
 IF @PrimaryOnly = 1 AND @rp_include = 0
 BEGIN
-    IF @rp_run IS NOT NULL
-        UPDATE dbo.DBA_PerfCheck_Report SET status = 'SKIPPED', run_end = GETDATE() WHERE run_id = @rp_run;
     PRINT N'Skipped: ' + @@SERVERNAME + N' is SECONDARY for every availability group (' + @rp_roles + N'). The primary replica reports them.';
-    IF OBJECT_ID('tempdb..#DBA_PerfCheck_Grid') IS NOT NULL
-        SELECT N'RESULT' AS [section], @@SERVERNAME AS instance, 'SKIPPED' AS status, N'SECONDARY for every availability group - the primary replica reports them' AS outcome, @rp_roles AS availability_groups;
+    SELECT N'RESULT' AS [section], @@SERVERNAME AS instance, 'SKIPPED' AS status, N'SECONDARY for every availability group - the primary replica reports them' AS outcome, @rp_roles AS availability_groups;
     RETURN;
 END;
 
@@ -1298,121 +1277,18 @@ FROM #qtx WHERE rn_r <= 5',
 END;
 
 /*#############################################################################
-  REPORT + EMAIL
+  RESULT
 #############################################################################*/
-DECLARE @r_tag varchar(10), @r_head nvarchar(max), @r_full nvarchar(max), @r_short nvarchar(max), @r_subject nvarchar(255),
-        @r_mailId int, @r_how nvarchar(200), @r_crit int, @r_warn int,
-        @r_imp varchar(6), @r_body nvarchar(max), @r_compact nvarchar(max), @r_try int = 1, @r_rc int, @r_kind nvarchar(100);
+DECLARE @r_tag varchar(10), @r_crit int, @r_warn int;
 SET @r_crit = @p_hCrit + @p_pCrit; SET @r_warn = @p_hWarn + @p_pWarn;
 SET @r_tag = CASE WHEN @r_crit > 0 THEN 'CRITICAL' WHEN @r_warn > 0 THEN 'WARNING' ELSE 'OK' END;
-SET @r_imp = CASE WHEN @r_tag = 'CRITICAL' THEN 'High' ELSE 'Normal' END;   -- EXEC parameters can't be expressions
-SET @r_head = N'<h1>' + CONVERT(nvarchar(max), @@SERVERNAME) + N'</h1>'
-    + N'<div class="banner" style="background:' + CASE @r_tag WHEN 'CRITICAL' THEN N'#f8d7da' WHEN 'WARNING' THEN N'#fff3cd' ELSE N'#d4edda' END + N'">'
-    + @r_tag + N' - ' + CASE WHEN @NoHealth = 0 THEN N'health: ' + CAST(@p_hCrit AS nvarchar(10)) + N' critical, ' + CAST(@p_hWarn AS nvarchar(10)) + N' warning(s)' ELSE N'' END
-    + CASE WHEN @NoHealth = 0 AND @NoPerf = 0 THEN N'; ' ELSE N'' END
-    + CASE WHEN @NoPerf = 0 THEN N'performance: ' + CAST(@p_pCrit AS nvarchar(10)) + N' critical, ' + CAST(@p_pWarn AS nvarchar(10)) + N' warning(s)' ELSE N'' END + N'</div>'
-    + N'<div>Label: <b>' + CONVERT(nvarchar(max), @Label) + N'</b> &nbsp;|&nbsp; '
-    + CASE WHEN @NoPerf = 0 THEN N'Window: every ' + CAST(@SampleSec AS nvarchar(10)) + N' s for ' + CAST(@DurationMin AS nvarchar(10)) + N' min &nbsp;|&nbsp; ' ELSE N'' END
-    + N'Run as: ' + CONVERT(nvarchar(max), SUSER_SNAME()) + N' &nbsp;|&nbsp; ' + CONVERT(nvarchar(16), @p_runStart, 120) + N' - ' + CONVERT(nvarchar(5), GETDATE(), 108) + N'</div>';
-SET @r_full  = N'<html><head><style>
-body{font-family:Segoe UI,Arial,sans-serif;font-size:12px;color:#222}
-h1{color:#fff;background:#1f4e79;padding:6px 10px;font-size:18px;margin:24px 0 6px 0} h2{color:#1f4e79;margin-bottom:2px} h3{color:#1f4e79;margin:18px 0 4px 0;border-bottom:1px solid #1f4e79}
-table{border-collapse:collapse;margin-bottom:8px} th{background:#1f4e79;color:#fff;padding:4px 6px;text-align:left;font-weight:600}
-td{border:1px solid #d0d0d0;padding:3px 6px;vertical-align:top}
-.banner{padding:10px 14px;font-size:14px;font-weight:600;margin:8px 0}
-</style></head><body>' + @r_head + @p_hFull + @p_pFull + N'</body></html>';
-SET @r_short = N'<html><head><style>
-body{font-family:Segoe UI,Arial,sans-serif;font-size:12px;color:#222}
-h1{color:#fff;background:#1f4e79;padding:6px 10px;font-size:18px;margin:24px 0 6px 0} h2{color:#1f4e79;margin-bottom:2px} h3{color:#1f4e79;margin:18px 0 4px 0;border-bottom:1px solid #1f4e79}
-table{border-collapse:collapse;margin-bottom:8px} th{background:#1f4e79;color:#fff;padding:4px 6px;text-align:left;font-weight:600}
-td{border:1px solid #d0d0d0;padding:3px 6px;vertical-align:top}
-.banner{padding:10px 14px;font-size:14px;font-weight:600;margin:8px 0}
-</style></head><body>' + @r_head + @p_hShort + @p_pShort;   -- summary: last-resort email body
-SET @r_compact = N'<html><head><style>
-body{font-family:Segoe UI,Arial,sans-serif;font-size:12px;color:#222}
-h1{color:#fff;background:#1f4e79;padding:6px 10px;font-size:18px;margin:24px 0 6px 0} h2{color:#1f4e79;margin-bottom:2px} h3{color:#1f4e79;margin:18px 0 4px 0;border-bottom:1px solid #1f4e79}
-table{border-collapse:collapse;margin-bottom:8px} th{background:#1f4e79;color:#fff;padding:4px 6px;text-align:left;font-weight:600}
-td{border:1px solid #d0d0d0;padding:3px 6px;vertical-align:top}
-.banner{padding:10px 14px;font-size:14px;font-weight:600;margin:8px 0}
-</style></head><body>' + @r_head + @p_hFull + @p_pMid
-               + N'<p style="color:#555">Compact report: the per-interval tables were left out because the full report could not be sent. Run the procedure with @SendEmail = 0 to see them.</p></body></html>';
-SET @r_subject = N'[' + @r_tag + N'] SQL Server Health & Performance Check [' + @Label + N'] - ' + @@SERVERNAME;
-
-IF @rp_run IS NOT NULL
-    UPDATE dbo.DBA_PerfCheck_Report
-    SET run_end = GETDATE(), status = @r_tag, critical = @r_crit, warnings = @r_warn,
-        summary_html = @r_head + @p_hShort + @p_pShort, report_html = @r_head + @p_hFull + @p_pFull
-    WHERE run_id = @rp_run;
-IF @SendEmail = 0 AND @SaveToTable = 1
-BEGIN
-    PRINT N'Saved in ' + DB_NAME() + N'.dbo.DBA_PerfCheck_Report, run_id ' + CAST(@rp_run AS nvarchar(20)) + N' (' + @r_tag + N').';
-    RETURN;
-END;
-IF @SendEmail = 0 AND OBJECT_ID('tempdb..#DBA_PerfCheck_Grid') IS NOT NULL
-BEGIN
-    SELECT N'RESULT' AS [section], @@SERVERNAME AS instance, @r_tag AS status,
-           CAST(@r_crit AS nvarchar(10)) + N' critical, ' + CAST(@r_warn AS nvarchar(10)) + N' warning(s)' AS outcome, @rp_roles AS availability_groups,
-           @p_runStart AS run_start, GETDATE() AS run_end;
-    RETURN;
-END;
-IF @SendEmail = 0
-BEGIN
-    -- testing: click the XML cell in SSMS to see the full HTML; save it as .html to view it in a browser
-    SELECT @r_tag AS result, @p_hCrit AS health_critical, @p_hWarn AS health_warnings, @p_pCrit AS perf_critical, @p_pWarn AS perf_warnings,
-           (SELECT @r_full AS [processing-instruction(report_html)] FOR XML PATH(''), TYPE) AS full_report_html,
-           (SELECT @r_short + N'</body></html>' AS [processing-instruction(email_body_html)] FOR XML PATH(''), TYPE) AS email_body_html;
-    RETURN;
-END;
-
-IF @MailProfile IS NULL
-    SELECT TOP (1) @MailProfile = p.name
-    FROM msdb.dbo.sysmail_profile AS p
-    LEFT JOIN msdb.dbo.sysmail_principalprofile AS pp ON pp.profile_id = p.profile_id AND pp.is_default = 1 AND pp.principal_sid = 0x00
-    WHERE EXISTS (SELECT 1 FROM msdb.dbo.sysmail_profileaccount AS pa WHERE pa.profile_id = p.profile_id)
-    ORDER BY CASE WHEN pp.profile_id IS NOT NULL THEN 0 ELSE 1 END, p.profile_id;
-IF @MailProfile IS NULL
-    RAISERROR(N'No Database Mail profile with an SMTP account on this instance - run database_mail_setup.sql (automation/perf-check-reports). The report was not sent.', 16, 1);
-
-SET @r_mailId = NULL;
--- The full report is the email body (no attachment). If Database Mail rejects it, the compact report
--- (without the per-interval tables and deadlock XML) is sent, then the short summary, so an email always goes out.
--- sp_send_dbmail can fail WITHOUT raising a catchable error, so the return code is checked too.
-WHILE @r_mailId IS NULL AND @r_try <= 3
-BEGIN
-    SET @r_body = CASE @r_try WHEN 1 THEN @r_full WHEN 2 THEN @r_compact
-                  ELSE @r_short + N'<p style="color:#a94442">Only the summary is shown: ' + CONVERT(nvarchar(max), ISNULL(@r_how, N''))
-                       + N'. Run EXEC ' + DB_NAME() + N'.dbo.usp_DBA_HealthPerfCheck @SendEmail = 0 in SSMS to see the full report.</p></body></html>' END;
-    SET @r_kind = CASE @r_try WHEN 1 THEN N'full report' WHEN 2 THEN N'compact report' ELSE N'summary' END;
-    BEGIN TRY
-        SET @r_rc = NULL;
-        EXEC @r_rc = msdb.dbo.sp_send_dbmail
-             @profile_name = @MailProfile, @recipients = @Recipients, @copy_recipients = @CopyRecipients, @from_address = @FromAddress,
-             @subject = @r_subject, @body_format = 'HTML', @importance = @r_imp, @body = @r_body, @mailitem_id = @r_mailId OUTPUT;
-        IF ISNULL(@r_rc, 1) <> 0 OR @r_mailId IS NULL
-        BEGIN
-            SET @r_mailId = NULL;
-            SET @r_how = ISNULL(@r_how + N'; ', N'') + @r_kind + N' (' + CAST(LEN(@r_body) / 1024 AS nvarchar(20)) + N' KB) rejected by Database Mail (return code '
-                       + ISNULL(CAST(@r_rc AS nvarchar(10)), N'none') + N')';
-        END
-        ELSE SET @r_how = @r_kind + N' in the email body (' + CAST(LEN(@r_body) / 1024 AS nvarchar(20)) + N' KB)';
-    END TRY
-    BEGIN CATCH
-        SET @r_mailId = NULL;
-        SET @r_how = ISNULL(@r_how + N'; ', N'') + @r_kind + N' failed: ' + ERROR_MESSAGE();
-    END CATCH;
-    SET @r_try += 1;
-END;
-IF @r_mailId IS NULL
-    RAISERROR(N'The report could not be emailed: %s', 16, 1, @r_how);
-
-PRINT N'Report ' + @r_tag + N' queued as Database Mail item ' + CAST(@r_mailId AS nvarchar(20)) + N' via profile ''' + @MailProfile + N''' (' + @r_how + N'). '
-    + N'Check: SELECT sent_status FROM msdb.dbo.sysmail_allitems WHERE mailitem_id = ' + CAST(@r_mailId AS nvarchar(20)) + N';';
+SELECT N'RESULT' AS [section], @@SERVERNAME AS instance, @r_tag AS status,
+       CAST(@r_crit AS nvarchar(10)) + N' critical, ' + CAST(@r_warn AS nvarchar(10)) + N' warning(s)' AS outcome, @rp_roles AS availability_groups,
+       @p_runStart AS run_start, GETDATE() AS run_end;
 
 END TRY
 BEGIN CATCH
     SET @p_err = ERROR_MESSAGE() + N' (line ' + CAST(ERROR_LINE() AS nvarchar(10)) + N')';
-    IF @rp_run IS NOT NULL
-        BEGIN TRY UPDATE dbo.DBA_PerfCheck_Report SET status = 'FAILED', run_end = GETDATE(), error_message = LEFT(@p_err, 4000) WHERE run_id = @rp_run; END TRY BEGIN CATCH END CATCH;
     -- make sure the server is put back even when the check fails
     BEGIN TRY
         IF EXISTS (SELECT 1 FROM sys.server_event_sessions WHERE name = N'DBA_PerfCheckJob') DROP EVENT SESSION DBA_PerfCheckJob ON SERVER;
@@ -1428,30 +1304,7 @@ BEGIN CATCH
     END TRY
     BEGIN CATCH
     END CATCH;
-    -- tell the team the check itself failed
-    IF @SendEmail = 1 AND NULLIF(LTRIM(@Recipients), N'') IS NOT NULL
-    BEGIN
-        BEGIN TRY
-            IF @MailProfile IS NULL
-                SELECT TOP (1) @MailProfile = p.name FROM msdb.dbo.sysmail_profile AS p
-                WHERE EXISTS (SELECT 1 FROM msdb.dbo.sysmail_profileaccount AS pa WHERE pa.profile_id = p.profile_id) ORDER BY p.profile_id;
-            DECLARE @c_subj nvarchar(255) = N'[FAILED] SQL Server Health & Performance Check [' + @Label + N'] - ' + @@SERVERNAME,
-                    @c_body nvarchar(max) = N'<html><head><style>
-body{font-family:Segoe UI,Arial,sans-serif;font-size:12px;color:#222}
-h1{color:#fff;background:#1f4e79;padding:6px 10px;font-size:18px;margin:24px 0 6px 0} h2{color:#1f4e79;margin-bottom:2px} h3{color:#1f4e79;margin:18px 0 4px 0;border-bottom:1px solid #1f4e79}
-table{border-collapse:collapse;margin-bottom:8px} th{background:#1f4e79;color:#fff;padding:4px 6px;text-align:left;font-weight:600}
-td{border:1px solid #d0d0d0;padding:3px 6px;vertical-align:top}
-.banner{padding:10px 14px;font-size:14px;font-weight:600;margin:8px 0}
-</style></head><body><h1>' + CONVERT(nvarchar(max), @@SERVERNAME) + N'</h1><div class="banner" style="background:#f8d7da">The check failed: '
-                                          + CONVERT(nvarchar(max), @p_err) + N'</div><div>Run as ' + CONVERT(nvarchar(max), SUSER_SNAME()) + N', started ' + CONVERT(nvarchar(16), @p_runStart, 120) + N'.</div></body></html>';
-            IF @MailProfile IS NOT NULL
-                EXEC msdb.dbo.sp_send_dbmail @profile_name = @MailProfile, @recipients = @Recipients, @copy_recipients = @CopyRecipients,
-                     @subject = @c_subj, @body = @c_body, @body_format = 'HTML', @importance = 'High';
-        END TRY
-        BEGIN CATCH
-        END CATCH;
-    END;
-    RAISERROR(N'Health & performance check failed: %s', 16, 1, @p_err);   -- the Agent job shows as failed
+    RAISERROR(N'Health & performance check failed: %s', 16, 1, @p_err);
 END CATCH;
 END;
 GO
@@ -1470,8 +1323,6 @@ DECLARE @SampleSec     int     = 30,         -- seconds between samples
 IF OBJECT_ID('tempdb..#DBA_PerfCheck_State') IS NOT NULL DROP TABLE #DBA_PerfCheck_State;
 CREATE TABLE #DBA_PerfCheck_State (id int NOT NULL PRIMARY KEY, orig_threshold int NOT NULL,
                                    changed_at datetime NOT NULL DEFAULT (GETDATE()), changed_by sysname NOT NULL DEFAULT (SUSER_SNAME()));
-IF OBJECT_ID('tempdb..#DBA_PerfCheck_Grid') IS NOT NULL DROP TABLE #DBA_PerfCheck_Grid;
-CREATE TABLE #DBA_PerfCheck_Grid (on_ bit);   -- grid mode: ends with the RESULT grid
 
 EXEC #usp_DBA_HealthPerfCheck
      @SampleSec     = @SampleSec,
@@ -1480,11 +1331,8 @@ EXEC #usp_DBA_HealthPerfCheck
      @PrimaryOnly   = @PrimaryOnly,
      @HideDatabase  = @HideDatabase,
      @PerfDatabases = @PerfDatabases,
-     @SendEmail     = 0,
-     @SaveToTable   = 0,
      @Label         = N'SSMS';
 
-DROP TABLE #DBA_PerfCheck_Grid;
 DROP TABLE #DBA_PerfCheck_State;
 DROP PROCEDURE #usp_DBA_HealthPerfCheck;
 DROP PROCEDURE #usp_DBA_HtmlTable;
