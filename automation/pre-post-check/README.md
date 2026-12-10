@@ -80,7 +80,10 @@ If POST finds no PRE for that ticket on some instances, it asks you **once, righ
 
 When the PRE of the same ticket recorded Always On AGs, **POST first fails every AG back to the replica that was primary at PRE**, then takes the POST snapshot. Nothing happens when there are no AGs, or when every AG is already on its PRE primary. That makes it safe to run POST on every VM of the cluster.
 
-- **Account:** it runs only as **your account** (the hidden Secondary Logon window). If the run is in the fail-safe (generic admin account), it doesn't fail over and the report says so.
+- **Account:**
+  - **Individual accounts** (yours through Secondary Logon, or a colleague's) fail back **every AG** in this ticket's PRE, whoever took the PRE.
+  - **The generic admin account** (listed in `SharedAdminAccounts`, default `admin.partner.db`) fails back **only the AGs whose PRE it captured itself**. The PRE file records who took it. It does this in the visible window **before** the hidden window starts, so every failover happens before any POST snapshot. Your account then handles the remaining AGs, including any the admin account couldn't do.
+  - If the hidden window can't start, the fail-safe uses the account you keyed in, so every AG is still allowed. If no account was keyed in, only the admin rule applies. Other AGs are *SKIPPED* with the reason.
 - **The failover:** for each AG it connects to the **PRE primary** and runs a **planned failover without data loss** there (`ALTER AVAILABILITY GROUP … FAILOVER`), never a forced one. The PRE primary must be in synchronous-commit mode. The script waits up to `FailbackSyncWaitMin` (10 min) for it to be SYNCHRONIZED. After the failover, it confirms the replica is primary and waits up to `FailbackResyncWaitMin` (10 min) for every database copy to resynchronize.
 - **Skipped and reported:**
   - the PRE primary is asynchronous-commit, not synchronized in time, or can't be reached
@@ -89,7 +92,7 @@ When the PRE of the same ticket recorded Always On AGs, **POST first fails every
 - **Report:** an *AG failback* table at the top of the report and email lists each AG, its PRE primary, the primary before, and the result (*FAILED BACK*, *ALREADY ON PRE PRIMARY*, *SKIPPED*, *FAILED* or *DRY RUN*). If an AG couldn't be failed back, the POST comparison shows it as a difference.
 - **Settings:** `FailbackAGs = $false` in `settings.psd1` turns it off. `FailbackDryRun = $true` only shows what would be failed back.
 
-Your account needs `ALTER AVAILABILITY GROUP` (or sysadmin) on every replica, and must be able to connect from this VM to the other replicas' SQL instances.
+The account that fails over needs `ALTER AVAILABILITY GROUP` (or sysadmin) on every replica, and must be able to connect from this VM to the other replicas' SQL instances.
 
 ## What is compared
 

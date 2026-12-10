@@ -54,11 +54,12 @@ param(
     [switch]   $Inner,
     [string]   $HandOff,              # internal: result file shared with the original (RDP) window
     [string]   $ConsoleFile,          # internal: the hidden run-as window writes its progress here; this window shows it
+    [string]   $FailbackFile,         # internal: AG failback results of the original (RDP) window, read by the hidden window
     [ValidateSet('Ask', 'Yes', 'No')]
     [string]   $BaselineFallback = 'Ask'   # POST without a PRE for the ticket: use the instance's latest PRE? (asked before the run)
 )
 
-$ToolVersion = '1.1.0'               # shown in the report / email footer; keep the same as --@version in HC_Snapshot.sql
+$ToolVersion = '1.2.0'               # shown in the report / email footer; keep the same as --@version in HC_Snapshot.sql
 
 # =============================================================================
 #  DEFAULT SETTINGS
@@ -95,6 +96,7 @@ $Config = @{
     FailbackDryRun        = $false   # $true = only show which AGs would be failed back, change nothing
     FailbackSyncWaitMin   = 10       # wait up to this long for the PRE primary to be SYNCHRONIZED before failing over
     FailbackResyncWaitMin = 10       # after the failover, wait up to this long for the AG to resynchronize
+    SharedAdminAccounts   = @('admin.partner.db', 'partner.admin.db')   # generic (shared RDP) accounts: they fail back only AGs whose PRE they captured
 }
 
 $ErrorActionPreference = 'Stop'
@@ -307,8 +309,13 @@ function Get-SnapshotMeta($File) {
 # ---- AG failback (POST) ----
 # Before the POST snapshot, every AG whose primary is not the replica recorded as primary in THIS ticket's
 # PRE is failed back to it: a planned failover without data loss only (target synchronous-commit and
-# SYNCHRONIZED; never forced), run on the PRE primary, as your account (hidden window only). An AG already
-# on its PRE primary is left alone, so POST can run on every VM of the cluster.
+# SYNCHRONIZED; never forced), run on the PRE primary. Accounts:
+#   - a generic admin account (SharedAdminAccounts, e.g. the RDP account) fails back ONLY the AGs whose PRE
+#     that same account captured; it does this in the visible window BEFORE the hidden window starts, so
+#     every failover happens before any POST snapshot
+#   - an individual account (yours, via Secondary Logon or keyed in for the fail-safe) fails back every AG
+#     of this ticket's PRE, whoever captured it
+# An AG already on its PRE primary is left alone, so POST can run on every VM of the cluster.
 function Get-SqlRow($Connection, [string]$Query, [hashtable]$Params = @{}) {
     $cmd = $Connection.CreateCommand(); $cmd.CommandText = $Query; $cmd.CommandTimeout = 60
     foreach ($k in $Params.Keys) { [void]$cmd.Parameters.AddWithValue($k, $Params[$k]) }
@@ -330,7 +337,10 @@ function Get-PreAgPrimaries($Targets) {
         try { $snap = $Json.DeserializeObject([System.IO.File]::ReadAllText($p.File.FullName)) } catch { continue }
         foreach ($r in @(Get-Rows $snap 'ag_replicas')) {
             $ag = Get-Val $r 'ag_name'; $prim = Get-Val $r 'primary_replica'
-            if ($ag -and $prim -and -not $map.Contains($ag)) { $map[$ag] = [pscustomobject]@{ AG = $ag; PrePrimary = $prim; PreFrom = $t.Instance } }
+            if ($ag -and $prim -and -not $map.Contains($ag)) {
+                $by = (([string]$snap['meta']['taken_by']) -split ' \(')[0].Trim()     # 'DOMAIN\user (fallback: ...)' -> 'DOMAIN\user'
+                $map[$ag] = [pscustomobject]@{ AG = $ag; PrePrimary = $prim; PreFrom = $t.Instance; TakenBy = $by }
+            }
         }
     }
     return $map
@@ -355,8 +365,9 @@ WHERE ag.name = @ag;
     return (Get-SqlRow $Connection $q @{ '@ag' = $Ag })
 }
 
-function Invoke-OneAgFailback($Ag) {
-    $res = [ordered]@{ AG = $Ag.AG; 'PRE primary' = $Ag.PrePrimary; 'Primary before' = ''; Result = ''; Detail = ''; status = 'OK' }
+function Invoke-OneAgFailback($Ag, [string]$RunAs, [switch]$Impersonate) {
+    $res = [ordered]@{ AG = $Ag.AG; 'PRE primary' = $Ag.PrePrimary; 'PRE taken by' = $Ag.TakenBy; 'Run as' = $RunAs
+                       'Primary before' = ''; Result = ''; Detail = ''; status = 'OK' }
     $done = {
         param($Result, $Detail, $Status)
         $res.Result = $Result; $res.Detail = $Detail; $res.status = $Status
@@ -365,9 +376,10 @@ function Invoke-OneAgFailback($Ag) {
         return [pscustomobject]$res
     }
     $target = $Ag.PrePrimary
-    $conn = New-SqlConnection $target
-    try { $conn.Open() }
-    catch { $conn.Dispose(); return (& $done 'SKIPPED' "cannot connect to $target as $($env:USERDOMAIN)\$($env:USERNAME): $($_.Exception.Message)" 'WARNING') }
+    $conn = New-SqlConnection $target; $ctx = $null
+    try { if ($Impersonate) { $ctx = $script:ImpIdentity.Impersonate() }; $conn.Open() }      # the login is fixed when the connection opens
+    catch { $conn.Dispose(); return (& $done 'SKIPPED' "cannot connect to $target as $($RunAs): $($_.Exception.Message)" 'WARNING') }
+    finally { if ($ctx) { $ctx.Undo() } }
     try {
         $st = Get-AgFailbackState $conn $Ag.AG
         if (-not $st) { return (& $done 'SKIPPED' "AG not found on $target" 'WARNING') }
@@ -440,13 +452,54 @@ WHERE ag.name = @ag AND (d.is_suspended = 1 OR NOT (
     finally { $conn.Dispose() }
 }
 
-function Invoke-AgFailback($Targets) {
+function Test-SharedAdmin([string]$Account) {
+    # generic admin account? (DOMAIN\name or name@domain; only the name is compared)
+    $n = ($Account -split '\\')[-1] -replace '@.*$', ''
+    return [bool](@($Config.SharedAdminAccounts) | Where-Object { $_ -and $_ -eq $n })
+}
+
+function Invoke-AgFailback($Targets, [string[]]$OnlyAGs = $null, [switch]$Impersonate) {
+    # -OnlyAGs: only these AGs. -Impersonate: as the keyed-in account (fail-safe in the visible window).
+    # Rule: a generic admin account (SharedAdminAccounts) only fails back AGs whose PRE it captured;
+    #       an individual account fails back every AG of this ticket's PRE.
+    $runAs = if ($Impersonate) { $script:ImpUser } else { "$($env:USERDOMAIN)\$($env:USERNAME)" }
+    $shared = Test-SharedAdmin $runAs
     $pre = Get-PreAgPrimaries $Targets
-    if ($pre.Count -eq 0) { return @() }
-    Write-Step ("`n=== AG failback to the primaries recorded in PRE ({0} AG(s)){1} ===" -f $pre.Count, $(if ($Config.FailbackDryRun) { ' - DRY RUN, nothing is changed' })) 'Green'
+    $list = @($pre.Values | Where-Object { $null -eq $OnlyAGs -or $OnlyAGs -contains $_.AG })
+    if ($list.Count -eq 0) { return @() }
+    Write-Step ("`n=== AG failback to the primaries recorded in PRE ({0} AG(s), as {1}{2}){3} ===" -f $list.Count, $runAs, $(if ($shared) { ' - generic admin: only AGs whose PRE it captured' }), $(if ($Config.FailbackDryRun) { ' - DRY RUN, nothing is changed' })) 'Green'
     $out = @()
-    foreach ($ag in @($pre.Values)) { $out += Invoke-OneAgFailback $ag }
+    foreach ($ag in $list) {
+        if ($shared -and $ag.TakenBy -ne $runAs) {
+            $why = "PRE was captured by $(if ($ag.TakenBy) { $ag.TakenBy } else { 'an unknown account' }); the generic admin account $runAs only fails back AGs whose PRE it captured - run POST with your own account (Secondary Logon) or fail back by hand"
+            Write-Step "  $($ag.AG): SKIPPED - $why" 'Yellow'
+            $out += [pscustomobject]@{ AG = $ag.AG; 'PRE primary' = $ag.PrePrimary; 'PRE taken by' = $ag.TakenBy; 'Run as' = $runAs; 'Primary before' = ''; Result = 'SKIPPED'; Detail = $why; status = 'WARNING' }
+            continue
+        }
+        $out += Invoke-OneAgFailback $ag $runAs -Impersonate:$Impersonate
+    }
     return $out
+}
+
+function Test-FailbackRetryable($Row) {
+    # Another account may succeed: no connection / login, AG not visible, the failover command failed, or the
+    # generic admin account was not allowed. Safety skips (async, not synchronized, distributed, read-scale)
+    # would be the same for any account.
+    return ($Row.Result -eq 'FAILED' -or ($Row.Result -eq 'SKIPPED' -and ([string]$Row.Detail -like 'cannot connect*' -or [string]$Row.Detail -like 'AG not found*' -or [string]$Row.Detail -like '*only fails back AGs whose PRE it captured*')))
+}
+
+function Merge-FailbackResults($Prior, $New) {
+    # one row per AG; a newer attempt replaces an older one
+    $m = [ordered]@{}
+    foreach ($r in @($Prior) + @($New)) { if ($r -and $r.AG -ne '(all)') { $m[[string]$r.AG] = $r } }
+    foreach ($r in @($New)) { if ($r -and $r.AG -eq '(all)') { $m['(all)'] = $r } }
+    return @($m.Values)
+}
+
+function Get-FailbackTodo($Targets, $Prior) {
+    # AGs of this ticket's PRE that were not tried yet, or that another account might still fail back
+    $prev = @{}; foreach ($r in @($Prior)) { if ($r -and $r.AG -ne '(all)') { $prev[[string]$r.AG] = $r } }
+    return @((Get-PreAgPrimaries $Targets).Values | Where-Object { -not $prev.ContainsKey($_.AG) -or (Test-FailbackRetryable $prev[$_.AG]) } | ForEach-Object { $_.AG })
 }
 
 function Get-SqlFilePath {
@@ -1076,6 +1129,22 @@ if (-not $Inner) {
         Grant-FolderAccess @($rdpUser, $cred.UserName)
         if (-not (Test-Path $Config.LogsFolder)) { try { New-Item -ItemType Directory -Path $Config.LogsFolder -Force | Out-Null } catch { } }
         $handOffFile = Join-Path $Config.LogsFolder ("handoff_{0}_{1}.json" -f (Get-Date -Format 'yyyyMMddHHmmss'), $PID)
+        # POST: the generic admin (RDP) account fails back the AGs whose PRE it captured - now, before the
+        # hidden window takes any snapshot. Your account (hidden window) then does every other AG.
+        $failbackFile = $null
+        if ($Phase -eq 'POST' -and $Config.FailbackAGs -and (Test-SharedAdmin $rdpUser)) {
+            try {
+                $own = @((Get-PreAgPrimaries @(Get-TargetInstances)).Values | Where-Object { $_.TakenBy -eq $rdpUser } | ForEach-Object { $_.AG })
+                if ($own.Count) { $script:FailbackResults = @(Invoke-AgFailback @(Get-TargetInstances) $own) }
+            }
+            catch { Write-Step "WARNING: AG failback as $rdpUser stopped: $($_.Exception.Message) - $($cred.UserName) will try every AG" 'Yellow' }
+            if (@($script:FailbackResults).Count) {
+                $failbackFile = Join-Path $Config.LogsFolder ("failback_{0}_{1}.json" -f (Get-Date -Format 'yyyyMMddHHmmss'), $PID)
+                $plainFb = @($script:FailbackResults | ForEach-Object { $h = @{}; foreach ($pp in $_.PSObject.Properties) { $h[$pp.Name] = [string]$pp.Value }; $h })
+                try { [System.IO.File]::WriteAllText($failbackFile, (ConvertTo-Json -InputObject $plainFb -Depth 4 -Compress), [System.Text.Encoding]::UTF8) }
+                catch { Write-Step "WARNING: could not write $($failbackFile): $($_.Exception.Message)" 'Yellow'; $failbackFile = $null }
+            }
+        }
         if (Start-SecondaryLogonService) {
             $consoleFile = Join-Path $Config.LogsFolder ("console_{0}_{1}.txt" -f (Get-Date -Format 'yyyyMMddHHmmss'), $PID)
             $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', "`"$PSCommandPath`"", '-Inner', '-Phase', $Phase, '-Ticket', $Ticket,
@@ -1083,6 +1152,7 @@ if (-not $Inner) {
             if ($SqlFile)   { $argList += @('-SqlFile', "`"$((Resolve-Path $SqlFile).Path)`"") }
             if ($script:SettingsUsed) { $argList += @('-SettingsFile', "`"$($script:SettingsUsed)`"") }
             if ($Instances) { $argList += @('-Instances', ($Instances -join ',')) }
+            if ($failbackFile) { $argList += @('-FailbackFile', "`"$failbackFile`"") }
             Write-Step "Starting the check as $($cred.UserName) (hidden window - its progress is shown here)..." 'Green'
             # No -Wait: with -Credential, Windows PowerShell's -Wait can fail with "Access is denied" AFTER the new
             # window has started. This window then ran the whole check too (two runs, two emails). Wait on the process instead.
@@ -1112,6 +1182,7 @@ if (-not $Inner) {
                 Remove-Item -LiteralPath $consoleFile -Force -ErrorAction SilentlyContinue
             }
         }
+        if ($failbackFile -and $launched) { Remove-Item -LiteralPath $failbackFile -Force -ErrorAction SilentlyContinue }
         if ($launched) {
             $ho = $null
             if (Test-Path -LiteralPath $handOffFile) {
@@ -1193,6 +1264,7 @@ try {
     if ($sqlVersion -ne $ToolVersion) { Write-Step "WARNING: HC_Snapshot.sql is version $sqlVersion but Invoke-PrePostCheck.ps1 is $ToolVersion - copy both files together." 'Yellow' }
     $targets = Get-TargetInstances
     if (-not $targets) { throw 'No SQL Server instances found on this VM and ExtraInstances is empty.' }
+    $allTargets = @($targets)
     if ($script:RetryErrors) { $targets = @($targets | Where-Object { $script:RetryErrors.ContainsKey([string]$_.Instance) }) }
     Write-Step (($targets | Format-Table Instance, Service, Status -AutoSize | Out-String).TrimEnd()) 'Gray'
     $ticketDir = Join-Path $Config.SnapshotRoot $Ticket
@@ -1217,19 +1289,24 @@ try {
     if ($script:HandOffMail) { $mailCandidates = @($script:HandOffMail) }
 
     # POST: fail the AGs back to the primaries recorded in this ticket's PRE, BEFORE the POST snapshot.
-    # Only as your account (the hidden Secondary Logon window); the fail-safe in this window never fails over.
+    # (A generic admin RDP account already did its own AGs before this window started - see Invoke-AgFailback.)
     if ($Phase -eq 'POST' -and $Config.FailbackAGs -and -not $script:RetryErrors) {
-        if ($Inner) {
-            try { $script:FailbackResults = @(Invoke-AgFailback $targets) }
-            catch {
-                Write-Step "WARNING: AG failback stopped: $($_.Exception.Message)" 'Yellow'
-                $script:FailbackResults = @([pscustomobject]@{ AG = '(all)'; 'PRE primary' = ''; 'Primary before' = ''; Result = 'FAILED'; Detail = $_.Exception.Message; status = 'CRITICAL' })
+        try {
+            $prior = @($script:FailbackResults)
+            if ($Inner -and $FailbackFile -and (Test-Path -LiteralPath $FailbackFile)) {
+                try { $prior = @($Json.DeserializeObject([System.IO.File]::ReadAllText($FailbackFile)) | ForEach-Object { New-Object psobject -Property $_ }) }
+                catch { Write-Step "WARNING: could not read the failback results of the original window: $($_.Exception.Message)" 'Yellow' }
             }
+            $todo = @(Get-FailbackTodo $allTargets $prior)
+            $new = @()
+            # hidden window: your account. Visible window running the whole check: the keyed-in account if there
+            # is one (fail-safe), else this window's account - the generic-admin rule is applied inside.
+            if ($todo.Count) { $new = @(Invoke-AgFailback $allTargets $todo -Impersonate:([bool]($script:ImpIdentity -and -not $Inner))) }
+            $script:FailbackResults = @(Merge-FailbackResults $prior $new)
         }
-        elseif ((Get-PreAgPrimaries $targets).Count -gt 0) {
-            $why = 'AG failback runs only as your account (Secondary Logon window); this run is the fail-safe - fail the AGs back by hand or with the AG failover tool, then run POST again'
-            Write-Step "WARNING: $why" 'Yellow'
-            $script:FailbackResults = @([pscustomobject]@{ AG = '(all)'; 'PRE primary' = ''; 'Primary before' = ''; Result = 'SKIPPED'; Detail = $why; status = 'WARNING' })
+        catch {
+            Write-Step "WARNING: AG failback stopped: $($_.Exception.Message)" 'Yellow'
+            $script:FailbackResults = @(Merge-FailbackResults $script:FailbackResults @([pscustomobject]@{ AG = '(all)'; 'PRE primary' = ''; 'PRE taken by' = ''; 'Run as' = $me; 'Primary before' = ''; Result = 'FAILED'; Detail = $_.Exception.Message; status = 'CRITICAL' }))
         }
     }
 
@@ -1452,7 +1529,7 @@ try {
         [System.IO.File]::WriteAllText($HandOff, (ConvertTo-Json -InputObject $payload -Depth 6 -Compress), [System.Text.Encoding]::UTF8)
         $handedOff = $true
         $summary = @($summary | Where-Object { $_.State -ne 'RETRY' })
-        Write-Step "`n$($retryRows.Count) instance(s) could not be checked as $me - the original window retries them as the RDP user and sends the combined report." 'Yellow'
+        Write-Step "`n$($retryRows.Count) instance(s) could not be checked as $me - the original window retries them as the RDP user and sends the combined report." 'Yellow' 
     }
 
     if (-not $handedOff) {
@@ -1488,7 +1565,7 @@ try {
         "<div>Ticket: <b>$(Enc $Ticket)</b> &nbsp;|&nbsp; Run by: $(Enc $me) &nbsp;|&nbsp; $(Get-Date -Format 'yyyy-MM-dd HH:mm') &nbsp;|&nbsp; Instances: $($summary.Count)</div>"
         '<h3>Summary</h3>'
         [string](ConvertTo-HtmlTable $summaryRows $summaryCols '' 'status')
-        $(if (@($script:FailbackResults).Count) { '<h3>AG failback to the PRE primaries (before the POST snapshot)</h3>' + [string](ConvertTo-HtmlTable $script:FailbackResults @('AG', 'PRE primary', 'Primary before', 'Result', 'Detail') '' 'status') })
+        $(if (@($script:FailbackResults).Count) { '<h3>AG failback to the PRE primaries (before the POST snapshot)</h3>' + [string](ConvertTo-HtmlTable $script:FailbackResults @('AG', 'PRE primary', 'Primary before', 'Result', 'Run as', 'PRE taken by', 'Detail') '' 'status') })
     ) -join '')
     $footer = "<p style='color:#888;font-size:11px;margin-top:24px'>Invoke-PrePostCheck.ps1 $(Enc $ToolVersion) &nbsp;|&nbsp; HC_Snapshot.sql $(Enc $sqlVersion) &nbsp;|&nbsp; $(Enc $env:COMPUTERNAME) &nbsp;|&nbsp; settings: $(Enc $(if ($script:SettingsUsed) { 'settings.psd1' } else { 'built-in defaults' }))</p>"
     $combinedHtml = [string]$HtmlHead + $header + (($summary | ForEach-Object { $_.FullHtml }) -join "<hr style='margin:30px 0'>") + $footer + '</body></html>'

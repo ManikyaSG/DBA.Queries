@@ -1,10 +1,10 @@
 # PRE / POST Change Check – SOP and Technical Guide
 
-Last updated: Dec 10, 2026 · Version 1.1.0
+Last updated: Dec 10, 2026 · Version 1.2.0
 
 ## 1. Purpose and scope
 
-This is the standard procedure for checking SQL Server before and after a change with the PRE / POST Change Check (v1.1.0). It is also the handover (KT) document for DBAs who support or change the tool. The code lives in [DBA.Queries / automation/pre-post-check](https://github.com/ManikyaSG/DBA.Queries/tree/main/automation/pre-post-check); the [README](../README.md) has the full list of what is compared.
+This is the standard procedure for checking SQL Server before and after a change with the PRE / POST Change Check (v1.2.0). It is also the handover (KT) document for DBAs who support or change the tool. The code lives in [DBA.Queries / automation/pre-post-check](https://github.com/ManikyaSG/DBA.Queries/tree/main/automation/pre-post-check); the [README](../README.md) has the full list of what is compared.
 
 **In scope:** SQL Server 2016–2025 on Windows VMs (including Always On AGs and FCIs), plus SSIS, SSRS and SSAS where they are installed.
 
@@ -68,7 +68,8 @@ You don't need to fail the AGs back yourself: POST does it (step 9a). Otherwise 
 9. Enter your account, as in step 3.
 
    9a. **AG failback:** if this ticket's PRE recorded AGs, POST first fails each AG back to its PRE primary (*=== AG failback ... ===* in the progress), then takes the snapshot.
-   - The failover is planned, with no data loss, and runs as your account on the PRE primary.
+   - The failover is planned, with no data loss, and runs on the PRE primary.
+   - Accounts: if the generic admin account (`SharedAdminAccounts`) took the PRE, it fails those AGs back first, before the hidden window starts (*=== AG failback ... as DOMAIN\admin.partner.db ===*). Your own account then fails back every other AG, whoever took the PRE. The report shows *Run as* and *PRE taken by* for each AG.
    - The PRE primary must be synchronous-commit. The script waits up to 10 min for it to be SYNCHRONIZED, and afterwards up to 10 min for the AG to resynchronize.
    - AGs already on their PRE primary are left alone, so you can run POST on every VM of the cluster, one after the other.
 
@@ -218,6 +219,7 @@ Only the settings you put in `settings.psd1` change; the rest use these defaults
 | `FailbackDryRun` | `$false` | Only show which AGs would be failed back; change nothing. |
 | `FailbackSyncWaitMin` | `10` | Wait for the PRE primary to be SYNCHRONIZED before failing over. |
 | `FailbackResyncWaitMin` | `10` | After the failover, wait for the AG to resynchronize. |
+| `SharedAdminAccounts` | `admin.partner.db`, `partner.admin.db` | Generic (shared RDP) accounts. They fail back only AGs whose PRE they captured; individual accounts fail back all. |
 
 ## 13. Troubleshooting and escalation
 
@@ -227,7 +229,7 @@ Only the settings you put in `settings.psd1` change; the rest use these defaults
 | AG failback `SKIPPED - … ASYNCHRONOUS_COMMIT` | The PRE primary is in asynchronous-commit mode, so a no-data-loss failover isn't possible. Switch it to synchronous commit, or fail back by hand. |
 | AG failback `SKIPPED - … not SYNCHRONIZED after 10 min` | The PRE primary is still catching up. Check send / redo queues, then run POST again (it only fails back what isn't back yet). |
 | AG failback `FAILED` | The `ALTER AVAILABILITY GROUP … FAILOVER` error is in *Detail*. Check the cluster and AG state before retrying. |
-| AG failback `SKIPPED - … fail-safe` | The run fell back to the generic admin account, which never fails over. Fix your account's access, then run POST again. |
+| AG failback `SKIPPED - … only fails back AGs whose PRE it captured` | The generic admin account ran without your account (no credentials keyed in), and someone else took the PRE for this AG. Run POST again and enter your own account, or fail back by hand. |
 | `Could not start the new window as … (Windows error 1326)` | Wrong password, or no domain in the user name. Enter `DOMAIN\user`. |
 | `… (Windows error 1385)` | Your account may not log on to this VM ("Allow log on locally"). Ask the Windows team, or answer C / Y to use the RDP account. |
 | `… (Windows error 1909 / 1330 / 1331)` | Account locked / password expired / disabled. |

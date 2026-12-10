@@ -44,4 +44,5 @@
     FailbackDryRun         = $false             # $true = only show which AGs would be failed back, change nothing
     FailbackSyncWaitMin    = 10                 # wait up to this long for the PRE primary to be SYNCHRONIZED
     FailbackResyncWaitMin  = 10                 # after the failover, wait up to this long for the AG to resynchronize
+    SharedAdminAccounts    = @('admin.partner.db', 'partner.admin.db')   # generic (shared RDP) accounts: fail back only AGs whose PRE they captured
 }
