@@ -11,7 +11,7 @@
  Tags    : [BOX] 2016 SP2 - 2025 / Azure VM   [MI] (services/disks skipped)
  Note    : Can also be run on its own in SSMS to see every section as a grid.
 *******************************************************************************/
---@version 1.2.0   (shown in the report footer; keep the same as $ToolVersion in Invoke-PrePostCheck.ps1)
+--@version 1.2.1   (shown in the report footer; keep the same as $ToolVersion in Invoke-PrePostCheck.ps1)
 SET NOCOUNT ON;
 SET QUOTED_IDENTIFIER ON; SET ANSI_NULLS ON; SET ANSI_PADDING ON; SET ANSI_WARNINGS ON;
 SET ARITHABORT ON; SET CONCAT_NULL_YIELDS_NULL ON; SET NUMERIC_ROUNDABORT OFF;
@@ -68,7 +68,12 @@ CREATE TABLE #el     (LogDate datetime, ProcessInfo nvarchar(50), [Text] nvarcha
 =============================================================================*/
 IF @is_mi = 0
 BEGIN
-    INSERT #svc EXEC (N'SELECT servicename, status_desc, startup_type_desc, service_account, last_startup_time, instant_file_initialization_enabled FROM sys.dm_server_services;');
+    BEGIN TRY
+        INSERT #svc EXEC (N'SELECT servicename, status_desc, startup_type_desc, service_account, last_startup_time, instant_file_initialization_enabled FROM sys.dm_server_services;');
+    END TRY
+    BEGIN CATCH
+        INSERT #issues SELECT 'WARNING', 'Service', N'not checked', LEFT(N'Could not read (' + ERROR_MESSAGE() + N')', 1900);
+    END CATCH;
     INSERT #issues SELECT 'CRITICAL', 'Service', servicename, 'Status: ' + status_desc
     FROM #svc WHERE status_desc <> N'Running' AND startup_type_desc = N'Automatic';
 END;
@@ -76,10 +81,12 @@ END;
 /*=============================================================================
   3. VITALS (CPU, memory, blocking, transactions, tempdb, errors)
 =============================================================================*/
-DECLARE @ticks bigint = (SELECT ms_ticks FROM sys.dm_os_sys_info),
+DECLARE @ticks bigint,
         @cpu_avg int, @cpu_max int, @ple bigint, @grants bigint, @blocked int, @blocked_max_s int,
         @oldest_tran_min int, @tempdb_free_pct decimal(5,1), @users int;
 
+BEGIN TRY
+SELECT @ticks = ms_ticks FROM sys.dm_os_sys_info;
 SELECT @cpu_avg = AVG(cpu), @cpu_max = MAX(cpu)
 FROM (SELECT TOP (30) 100 - x.r.value('(Record/SchedulerMonitorEvent/SystemHealth/SystemIdle)[1]', 'int') AS cpu
       FROM sys.dm_os_ring_buffers rb CROSS APPLY (SELECT CAST(rb.record AS xml)) x(r)
@@ -93,6 +100,10 @@ FROM sys.dm_tran_active_transactions at JOIN sys.dm_tran_session_transactions st
 JOIN sys.dm_exec_sessions s ON s.session_id = st.session_id WHERE s.is_user_process = 1;
 SELECT @tempdb_free_pct = CAST(100.0 * SUM(unallocated_extent_page_count) / NULLIF(SUM(total_page_count), 0) AS decimal(5,1)) FROM tempdb.sys.dm_db_file_space_usage;
 SELECT @users = COUNT(*) FROM sys.dm_exec_sessions WHERE is_user_process = 1;
+END TRY
+BEGIN CATCH
+INSERT #issues SELECT 'WARNING', 'Vitals', N'not checked', LEFT(N'Could not read (' + ERROR_MESSAGE() + N')', 1900);
+END CATCH;
 
 INSERT #vitals (metric, value, status) VALUES
  (N'CPU last 30 min (avg / max %)', CAST(ISNULL(@cpu_avg, 0) AS nvarchar(10)) + N' / ' + CAST(ISNULL(@cpu_max, 0) AS nvarchar(10)),
@@ -182,6 +193,13 @@ INSERT #issues SELECT status, 'Database', name, notes FROM #db WHERE status <> '
 /*=============================================================================
   5. ALWAYS ON: AGs, REPLICAS (NODES), ROLES, LISTENERS, DB SYNC
 =============================================================================*/
+CREATE TABLE #agr (ag_name sysname, primary_replica nvarchar(256) NULL, replica_node nvarchar(256), role_desc nvarchar(60) NULL,
+                   availability_mode_desc nvarchar(60) NULL, failover_mode_desc nvarchar(60) NULL, connected_state_desc nvarchar(60) NULL,
+                   synchronization_health_desc nvarchar(60) NULL, operational_state_desc nvarchar(60) NULL,
+                   secondary_role_allow_connections_desc nvarchar(60) NULL, endpoint_url nvarchar(256) NULL, backup_priority int NULL,
+                   listeners nvarchar(max) NULL, last_connect_error_description nvarchar(1024) NULL, status varchar(10));
+BEGIN TRY
+INSERT #agr
 SELECT ag.name AS ag_name, ags.primary_replica, ar.replica_server_name AS replica_node,
        ars.role_desc, ar.availability_mode_desc, ar.failover_mode_desc,
        ars.connected_state_desc, ars.synchronization_health_desc, ars.operational_state_desc,
@@ -192,27 +210,39 @@ SELECT ag.name AS ag_name, ags.primary_replica, ar.replica_server_name AS replic
        ars.last_connect_error_description,
        CAST(CASE WHEN ars.connected_state_desc = 'CONNECTED' AND ars.synchronization_health_desc = 'HEALTHY' THEN 'OK'
                  WHEN ars.role_desc IS NULL THEN 'WARNING' ELSE 'CRITICAL' END AS varchar(10)) AS status
-INTO #agr
 FROM sys.availability_groups AS ag
 JOIN sys.dm_hadr_availability_group_states AS ags ON ags.group_id = ag.group_id
 JOIN sys.availability_replicas AS ar ON ar.group_id = ag.group_id
 LEFT JOIN sys.dm_hadr_availability_replica_states AS ars ON ars.replica_id = ar.replica_id;
+END TRY
+BEGIN CATCH
+INSERT #issues SELECT 'WARNING', 'AlwaysOn replica', N'not checked', LEFT(N'Could not read (' + ERROR_MESSAGE() + N')', 1900);
+END CATCH;
 
 INSERT #issues SELECT status, 'AlwaysOn replica', ag_name + N' / ' + replica_node,
        ISNULL(role_desc, N'state not visible from this replica') + N', ' + ISNULL(connected_state_desc, N'?') + N', ' + ISNULL(synchronization_health_desc, N'?')
        + ISNULL(N', ' + last_connect_error_description, N'')
 FROM #agr WHERE status <> 'OK';
 
+CREATE TABLE #agdb (ag_name sysname, database_name sysname NULL, replica_node nvarchar(256), role nvarchar(10),
+                    synchronization_state_desc nvarchar(60) NULL, synchronization_health_desc nvarchar(60) NULL, is_suspended bit NULL,
+                    suspend_reason_desc nvarchar(60) NULL, send_queue_kb bigint NULL, redo_queue_kb bigint NULL,
+                    secondary_lag_seconds bigint NULL, last_commit_time datetime NULL, status varchar(10));
+BEGIN TRY
+INSERT #agdb
 SELECT ag.name AS ag_name, DB_NAME(drs.database_id) AS database_name, ar.replica_server_name AS replica_node,
        CASE WHEN drs.is_primary_replica = 1 THEN N'PRIMARY' ELSE N'SECONDARY' END AS role,
        drs.synchronization_state_desc, drs.synchronization_health_desc, drs.is_suspended, drs.suspend_reason_desc,
        drs.log_send_queue_size AS send_queue_kb, drs.redo_queue_size AS redo_queue_kb,
        drs.secondary_lag_seconds, drs.last_commit_time,
        CAST(CASE WHEN drs.synchronization_health_desc = 'HEALTHY' AND drs.is_suspended = 0 THEN 'OK' ELSE 'CRITICAL' END AS varchar(10)) AS status
-INTO #agdb
 FROM sys.dm_hadr_database_replica_states AS drs
 JOIN sys.availability_replicas AS ar ON ar.replica_id = drs.replica_id
 JOIN sys.availability_groups AS ag ON ag.group_id = drs.group_id;
+END TRY
+BEGIN CATCH
+INSERT #issues SELECT 'WARNING', 'AlwaysOn database', N'not checked', LEFT(N'Could not read (' + ERROR_MESSAGE() + N')', 1900);
+END CATCH;
 
 INSERT #issues SELECT status, 'AlwaysOn database', ag_name + N' / ' + database_name + N' @ ' + replica_node,
        synchronization_state_desc + CASE WHEN is_suspended = 1 THEN N' SUSPENDED (' + ISNULL(suspend_reason_desc, N'') + N')' ELSE N'' END
@@ -220,10 +250,18 @@ INSERT #issues SELECT status, 'AlwaysOn database', ag_name + N' / ' + database_n
 FROM #agdb WHERE status <> 'OK';
 
 -- Cluster (AG on WSFC / FCI)
+CREATE TABLE #cluster (cluster_name nvarchar(256) NULL, quorum_type_desc nvarchar(60) NULL, quorum_state_desc nvarchar(60) NULL,
+                       member_name nvarchar(256), member_type_desc nvarchar(60) NULL, member_state_desc nvarchar(60) NULL,
+                       number_of_quorum_votes int NULL, status varchar(10));
+BEGIN TRY
+INSERT #cluster
 SELECT c.cluster_name, c.quorum_type_desc, c.quorum_state_desc, m.member_name, m.member_type_desc, m.member_state_desc, m.number_of_quorum_votes,
        CAST(CASE WHEN m.member_state_desc = 'UP' AND c.quorum_state_desc = 'NORMAL_QUORUM' THEN 'OK' ELSE 'CRITICAL' END AS varchar(10)) AS status
-INTO #cluster
 FROM sys.dm_hadr_cluster AS c CROSS JOIN sys.dm_hadr_cluster_members AS m;
+END TRY
+BEGIN CATCH
+INSERT #issues SELECT 'WARNING', 'Cluster', N'not checked', LEFT(N'Could not read (' + ERROR_MESSAGE() + N')', 1900);
+END CATCH;
 
 INSERT #issues SELECT status, 'Cluster', member_name, member_type_desc + N' ' + member_state_desc + N', quorum ' + quorum_state_desc
 FROM #cluster WHERE status <> 'OK';
@@ -233,11 +271,16 @@ FROM #cluster WHERE status <> 'OK';
 =============================================================================*/
 IF @is_mi = 0
 BEGIN
+    BEGIN TRY
     INSERT #disk (volume, label, total_gb, free_gb, free_pct)
     EXEC (N'SELECT DISTINCT vs.volume_mount_point, vs.logical_volume_name,
                    CAST(vs.total_bytes / 1073741824.0 AS decimal(18,1)), CAST(vs.available_bytes / 1073741824.0 AS decimal(18,1)),
                    CAST(100.0 * vs.available_bytes / vs.total_bytes AS decimal(5,1))
             FROM sys.master_files mf CROSS APPLY sys.dm_os_volume_stats(mf.database_id, mf.file_id) vs;');
+    END TRY
+    BEGIN CATCH
+        INSERT #issues SELECT 'WARNING', 'Disk', N'not checked', LEFT(N'Could not read (' + ERROR_MESSAGE() + N')', 1900);
+    END CATCH;
     UPDATE #disk SET status = CASE WHEN free_pct < @DiskCritPct THEN 'CRITICAL' WHEN free_pct < @DiskWarnPct THEN 'WARNING' ELSE 'OK' END;
     INSERT #issues SELECT status, 'Disk', volume, CAST(free_gb AS nvarchar(20)) + N' GB free of ' + CAST(total_gb AS nvarchar(20)) + N' GB (' + CAST(free_pct AS nvarchar(10)) + N'%)'
     FROM #disk WHERE status <> 'OK';
@@ -311,9 +354,14 @@ FROM #jobs GROUP BY job_name;
 /*=============================================================================
   9. ERROR LOG: SEVERITY >= 17, CORRUPTION, I/O STALLS (current log)
 =============================================================================*/
-INSERT #el EXEC sys.xp_readerrorlog 0, 1, N'Severity:';
-INSERT #el EXEC sys.xp_readerrorlog 0, 1, N'I/O requests taking longer than';
-INSERT #el EXEC sys.xp_readerrorlog 0, 1, N'stack dump';
+BEGIN TRY   -- xp_readerrorlog needs securityadmin / sysadmin
+    INSERT #el EXEC sys.xp_readerrorlog 0, 1, N'Severity:';
+    INSERT #el EXEC sys.xp_readerrorlog 0, 1, N'I/O requests taking longer than';
+    INSERT #el EXEC sys.xp_readerrorlog 0, 1, N'stack dump';
+END TRY
+BEGIN CATCH
+    INSERT #issues SELECT 'WARNING', 'Error log', N'not checked', LEFT(N'Could not read (' + ERROR_MESSAGE() + N')', 1900);
+END CATCH;
 
 SELECT DISTINCT e.LogDate, e.ProcessInfo, LEFT(e.[Text], 1000) AS message
 INTO #errlog
@@ -329,6 +377,7 @@ FROM #errlog HAVING COUNT(*) > 0;
 /*=============================================================================
   10. CERTIFICATES (TDE / backup encryption / endpoints)
 =============================================================================*/
+BEGIN TRY
 INSERT #issues
 SELECT 'WARNING', 'Certificate', c.name,
        N'Expires ' + CONVERT(nvarchar(10), c.expiry_date, 120)
@@ -338,13 +387,38 @@ FROM master.sys.certificates AS c
 WHERE c.name NOT LIKE N'##%'
   AND (c.expiry_date < DATEADD(DAY, @CertWarnDays, @now)
        OR (c.pvt_key_last_backup_date IS NULL AND EXISTS (SELECT 1 FROM sys.dm_database_encryption_keys k WHERE k.encryptor_thumbprint = c.thumbprint)));
+END TRY
+BEGIN CATCH
+    INSERT #issues SELECT 'WARNING', 'Certificate', N'not checked', LEFT(N'Could not read (' + ERROR_MESSAGE() + N')', 1900);
+END CATCH;
 
 /*=============================================================================
   11. EXTRA DATA FOR PRE / POST COMPARISON
 =============================================================================*/
 IF OBJECT_ID('tempdb..#tf') IS NOT NULL DROP TABLE #tf;
 CREATE TABLE #tf (TraceFlag int, Status int, Global int, Session int);
-INSERT #tf EXEC (N'DBCC TRACESTATUS(-1) WITH NO_INFOMSGS');
+BEGIN TRY
+    INSERT #tf EXEC (N'DBCC TRACESTATUS(-1) WITH NO_INFOMSGS');
+END TRY
+BEGIN CATCH
+    INSERT #issues SELECT 'WARNING', 'Trace flags', N'not checked', LEFT(N'Could not read (' + ERROR_MESSAGE() + N')', 1900);
+END CATCH;
+
+-- Agent jobs (msdb read access needed)
+IF OBJECT_ID('tempdb..#jobdef') IS NOT NULL DROP TABLE #jobdef;
+CREATE TABLE #jobdef (name sysname, enabled nvarchar(5), owner nvarchar(256) NULL, category sysname NULL, last_outcome nvarchar(20), last_run nvarchar(16) NULL);
+BEGIN TRY
+    INSERT #jobdef
+    SELECT j.name, CAST(j.enabled AS nvarchar(5)), SUSER_SNAME(j.owner_sid), c.name,
+           CASE js.last_run_outcome WHEN 0 THEN N'Failed' WHEN 1 THEN N'Succeeded' WHEN 3 THEN N'Canceled' ELSE N'Unknown' END,
+           CASE WHEN js.last_run_date > 0 THEN CONVERT(nvarchar(16), DATETIMEFROMPARTS(js.last_run_date / 10000, js.last_run_date / 100 % 100, js.last_run_date % 100, js.last_run_time / 10000, js.last_run_time / 100 % 100, js.last_run_time % 100, 0), 120) END
+    FROM msdb.dbo.sysjobs AS j
+    LEFT JOIN msdb.dbo.sysjobservers AS js ON js.job_id = j.job_id
+    LEFT JOIN msdb.dbo.syscategories AS c ON c.category_id = j.category_id;
+END TRY
+BEGIN CATCH
+    INSERT #issues SELECT 'WARNING', 'Agent job', N'not checked', LEFT(N'Could not read (' + ERROR_MESSAGE() + N')', 1900);
+END CATCH;
 
 /*=============================================================================
   12. SSIS CATALOG (SSISDB) - catalog settings, projects, environments, failures
@@ -535,14 +609,8 @@ SELECT N'files' AS _section, database_name, logical_name, type_desc AS type, phy
        CAST(size_mb AS nvarchar(30)) AS size_mb, CAST(used_mb AS nvarchar(30)) AS used_mb, growth, max_size, status
 FROM #files ORDER BY database_name, logical_name;
 
-SELECT N'jobs' AS _section, j.name, CAST(j.enabled AS nvarchar(5)) AS enabled, SUSER_SNAME(j.owner_sid) AS owner,
-       c.name AS category,
-       CASE js.last_run_outcome WHEN 0 THEN N'Failed' WHEN 1 THEN N'Succeeded' WHEN 3 THEN N'Canceled' ELSE N'Unknown' END AS last_outcome,
-       CASE WHEN js.last_run_date > 0 THEN CONVERT(nvarchar(16), DATETIMEFROMPARTS(js.last_run_date / 10000, js.last_run_date / 100 % 100, js.last_run_date % 100, js.last_run_time / 10000, js.last_run_time / 100 % 100, js.last_run_time % 100, 0), 120) END AS last_run
-FROM msdb.dbo.sysjobs AS j
-LEFT JOIN msdb.dbo.sysjobservers AS js ON js.job_id = j.job_id
-LEFT JOIN msdb.dbo.syscategories AS c ON c.category_id = j.category_id
-ORDER BY j.name;
+SELECT N'jobs' AS _section, name, enabled, owner, category, last_outcome, last_run
+FROM #jobdef ORDER BY name;
 
 SELECT N'logins' AS _section, name, type_desc AS type, CAST(is_disabled AS nvarchar(5)) AS is_disabled, ISNULL(default_database_name, N'') AS default_database
 FROM sys.server_principals

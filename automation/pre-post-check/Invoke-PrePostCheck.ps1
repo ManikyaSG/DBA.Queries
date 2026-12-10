@@ -59,7 +59,7 @@ param(
     [string]   $BaselineFallback = 'Ask'   # POST without a PRE for the ticket: use the instance's latest PRE? (asked before the run)
 )
 
-$ToolVersion = '1.2.0'               # shown in the report / email footer; keep the same as --@version in HC_Snapshot.sql
+$ToolVersion = '1.2.1'               # shown in the report / email footer; keep the same as --@version in HC_Snapshot.sql
 
 # =============================================================================
 #  DEFAULT SETTINGS
@@ -514,7 +514,8 @@ function Get-LocalSqlInstances {
     $regKey = 'HKLM:\SOFTWARE\Microsoft\Microsoft SQL Server\Instance Names\SQL'
     if (-not (Test-Path $regKey)) { return $result }
     $skip = 'PSPath', 'PSParentPath', 'PSChildName', 'PSDrive', 'PSProvider'
-    $props = Get-ItemProperty -Path $regKey
+    try { $props = Get-ItemProperty -Path $regKey -ErrorAction Stop }
+    catch { Write-Step "WARNING: could not read the SQL Server instance list from the registry: $($_.Exception.Message)" 'Yellow'; return $result }
     foreach ($p in $props.PSObject.Properties | Where-Object { $skip -notcontains $_.Name }) {
         $instName = $p.Name; $instId = $p.Value
         $svcName  = if ($instName -eq 'MSSQLSERVER') { 'MSSQLSERVER' } else { 'MSSQL$' + $instName }
@@ -820,6 +821,7 @@ function Get-Snapshot($Connection, [string]$SqlText) {
     $cmd.CommandText = $SqlText
     $cmd.CommandTimeout = $Config.QueryTimeoutSec
     $reader = $cmd.ExecuteReader()
+    try {
     do {
         if ($reader.FieldCount -gt 0 -and $reader.GetName(0) -eq '_section') {
             $names = @(); for ($i = 1; $i -lt $reader.FieldCount; $i++) { $names += $reader.GetName($i) }
@@ -835,7 +837,8 @@ function Get-Snapshot($Connection, [string]$SqlText) {
         }
         else { while ($reader.Read()) { } }
     } while ($reader.NextResult())
-    $reader.Close()
+    }
+    finally { $reader.Close() }      # never leave an open reader on the connection
     return @{ sections = $sections; columns = $columns }
 }
 
@@ -1064,6 +1067,8 @@ function Send-DbMail($Connection, [string]$MailProfileName, [string]$Subject, [s
 #  OUTER: prompts + log on as your account (used for SQL connections)
 # =============================================================================
 if (-not $Inner) {
+  $launched = $false; $proc = $null
+  try {
     Write-Step "=== SQL Server PRE / POST change check  (v$ToolVersion) ===" 'Green'
     if ($script:SettingsUsed) { Write-Step "Settings   : $($script:SettingsUsed)" 'DarkGray' }
     else { Write-Step "Settings   : built-in defaults (no settings.psd1 - copy settings.example.psd1 to settings.psd1 and set your values)" 'Yellow' }
@@ -1227,6 +1232,21 @@ if (-not $Inner) {
             }
         }
     }
+  }
+  catch {
+    # FAIL-SAFE: an unexpected error in the start-up steps never stops the check
+    Write-Step "ERROR in the start-up steps: $($_.Exception.Message)" 'Red'
+    if ($proc) {
+        # the hidden window was started: let it finish, never run the check twice
+        try { while (-not $proc.HasExited) { Start-Sleep -Seconds 2 } } catch { }
+        Write-Step "The check as your account has finished - see its report / email and the newest PrePostCheck_*.log in $($Config.LogsFolder)." 'Yellow'
+        Read-Host "`nPress Enter to close"; exit 1
+    }
+    if ($Phase -notin @('PRE', 'POST', 'HEALTH')) { Read-Host 'Press Enter to close'; exit 1 }
+    if (-not $Ticket) { $Ticket = if ($Phase -eq 'HEALTH') { 'DAILY' } else { 'NO-TICKET' } }
+    if ($BaselineFallback -eq 'Ask') { $BaselineFallback = 'No' }
+    Write-Step "Fail-safe: continuing in this window as $(if ($script:ImpUser) { "$($script:ImpUser), then " })$env:USERDOMAIN\$env:USERNAME." 'Yellow'
+  }
 }
 
 # =============================================================================
@@ -1241,7 +1261,7 @@ foreach ($key in @('SnapshotRoot', 'ReportsFolder', 'LogsFolder')) {
     catch {
         if ($key -eq 'SnapshotRoot' -and -not $script:RetryErrors) { Write-Step "ERROR: no write access to $($Config[$key]). Snapshots must be stored there - fix folder permissions." 'Red'; if (-not $Inner) { Read-Host 'Press Enter to close' }; exit 1 }
         $fallback = Join-Path $env:TEMP ('DBA_PrePostCheck\' + (Split-Path $Config[$key] -Leaf))
-        New-Item -ItemType Directory -Path $fallback -Force | Out-Null
+        try { New-Item -ItemType Directory -Path $fallback -Force | Out-Null } catch { }
         Write-Step "WARNING: no write access to $($Config[$key]) - using $fallback" 'Yellow'; $Config[$key] = $fallback
     }
 }
@@ -1357,7 +1377,17 @@ try {
             else { Write-Step "Database Mail is not configured / enabled on $($t.Instance) - another instance will be used to send, if any." 'Yellow' }
 
             Write-Step 'Collecting snapshot...'
-            $data = Get-Snapshot $conn $sqlText
+            try { $data = Get-Snapshot $conn $sqlText }
+            catch {
+                # FAIL-SAFE: a dropped connection / deadlock gets one more try on a new connection
+                $firstErr = $_.Exception.Message
+                if ($firstErr -match 'Timeout') { throw }
+                Write-Step "Snapshot failed ($firstErr) - retrying once on a new connection..." 'Yellow'
+                try { $conn.Dispose() } catch { }; $conn = $null
+                Start-Sleep -Seconds 5
+                $conn = (Open-SqlConnection $t.Instance -NoImpersonation:([bool]$script:RetryErrors)).Connection
+                $data = Get-Snapshot $conn $sqlText
+            }
             if ($machineBi -and $t.Service) {
                 foreach ($k in @($machineBi.sections.Keys)) { $data.sections[$k] = $machineBi.sections[$k]; $data.columns[$k] = $machineBi.columns[$k] }
                 if ($machineBi.issues.Count -gt 0) {
@@ -1376,17 +1406,26 @@ try {
             }
             $safe = Get-SafeFileName $t.Instance
             $snapFile = Join-Path $ticketDir ("{0}_{1}_{2}.json" -f $safe, $Phase, $stamp)
+            $snapNotSaved = $null
             if ($Phase -ne 'HEALTH') {
                 $jsonText = ConvertTo-Json -InputObject (ConvertTo-PlainObject $snap) -Depth 20 -Compress
                 try { [System.IO.File]::WriteAllText($snapFile, $jsonText, [System.Text.Encoding]::UTF8); Write-Step "Snapshot saved : $snapFile" }
                 catch {
                     # Don't lose the check: save to this account's TEMP folder and say so in the report
-                    $tmpDir = Join-Path $env:TEMP ("DBA_PrePostCheck\Snapshots\" + $Ticket)
-                    New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
-                    $snapFile2 = Join-Path $tmpDir (Split-Path $snapFile -Leaf)
-                    [System.IO.File]::WriteAllText($snapFile2, $jsonText, [System.Text.Encoding]::UTF8)
-                    Write-Step "WARNING: no write access to $ticketDir as $($row.ConnectedAs) - snapshot saved to $snapFile2 instead. Copy it into $ticketDir before the POST run." 'Yellow'
-                    $snapFile = "$snapFile2 (NOT in $ticketDir - copy it there before POST)"
+                    $firstErr = $_.Exception.Message
+                    try {
+                        $tmpDir = Join-Path $env:TEMP ("DBA_PrePostCheck\Snapshots\" + $Ticket)
+                        New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+                        $snapFile2 = Join-Path $tmpDir (Split-Path $snapFile -Leaf)
+                        [System.IO.File]::WriteAllText($snapFile2, $jsonText, [System.Text.Encoding]::UTF8)
+                        Write-Step "WARNING: no write access to $ticketDir as $($row.ConnectedAs) - snapshot saved to $snapFile2 instead. Copy it into $ticketDir before the POST run." 'Yellow'
+                        $snapFile = "$snapFile2 (NOT in $ticketDir - copy it there before POST)"
+                    }
+                    catch {
+                        $snapNotSaved = "snapshot could not be saved ($firstErr; TEMP: $($_.Exception.Message))"
+                        Write-Step "ERROR: $snapNotSaved" 'Red'
+                        $snapFile = "NOT SAVED - $snapNotSaved"
+                    }
                 }
             }
             $issues = @(Get-Rows $snap 'issues')
@@ -1413,9 +1452,11 @@ try {
             elseif ($Phase -eq 'PRE') {
                 $color = if ($crit -gt 0) { '#f8d7da' } elseif ($warn -gt 0) { '#fff3cd' } else { '#d4edda' }
                 $row.Outcome = 'PRE CAPTURED'; $row.State = 'PRE'
+                if ($snapNotSaved) { $row.Outcome = "FAILED: PRE checked but $snapNotSaved - run PRE again"; $row.State = 'FAILED'; $color = '#f8d7da' }
                 $row.Expected = "$crit critical, $warn warning(s)"
                 $row.ShortHtml = (@(
                     "<h1>$(Enc $t.Instance)</h1>"
+                    $(if ($snapNotSaved) { "<div class='banner' style='background:#f8d7da'>$(Enc $row.Outcome)</div>" })
                     "<div class='banner' style='background:$color'>PRE snapshot captured. Current state: $crit critical, $warn warning(s) - these will NOT count as new problems in the POST check.</div>"
                     "<div>Build: $(Enc $snap.meta.build) &nbsp;|&nbsp; Snapshot: $(Enc $snapFile)</div>"
                     "<h3>Needs attention now ($($issues.Count))</h3>"
@@ -1423,7 +1464,7 @@ try {
                 ) -join '')
                 $row.FullHtml = $row.ShortHtml + $fullReport
                 $row.BodyHtml = $row.ShortHtml + $bodyReport
-                Write-Step $row.Outcome 'Green'
+                Write-Step $row.Outcome $(if ($snapNotSaved) { 'Red' } else { 'Green' })
             }
             else {
                 # ---- find the PRE baseline -------------------------------------------------
@@ -1446,11 +1487,20 @@ try {
                     if ($use -eq 'Yes') { $preFile = $found.File; Write-Step ("No PRE for ticket {0} - using the latest PRE (ticket {1}, taken {2} by {3}) as agreed." -f $Ticket, $cm['ticket'], $cm['taken_at'], $cm['taken_by']) 'Yellow' }
                     else { Write-Step ("No PRE for ticket {0} - the latest PRE (ticket {1}, taken {2}) is not used." -f $Ticket, $cm['ticket'], $cm['taken_at']) 'Yellow' }
                 }
-                $pre = $null
+                $pre = $null; $preErr = ''
                 if ($preFile) {
-                    $pre = $Json.DeserializeObject([System.IO.File]::ReadAllText($preFile.FullName))
-                    $row.Baseline = "$($pre['meta']['ticket']) @ $($pre['meta']['taken_at'])"
-                    Write-Step "Baseline (PRE) : $($preFile.FullName)"
+                    try {
+                        $pre = $Json.DeserializeObject([System.IO.File]::ReadAllText($preFile.FullName))
+                        if (-not $pre -or -not $pre['meta'] -or -not $pre['sections']) { throw 'the file is incomplete' }
+                        $row.Baseline = "$($pre['meta']['ticket']) @ $($pre['meta']['taken_at'])"
+                        Write-Step "Baseline (PRE) : $($preFile.FullName)"
+                    }
+                    catch {
+                        $pre = $null
+                        $preErr = "PRE file $($preFile.FullName) could not be read ($($_.Exception.Message))"
+                        $row.Baseline = 'unreadable PRE file'
+                        Write-Step "WARNING: $preErr - reported as NO BASELINE." 'Yellow'
+                    }
                 }
 
                 if ($pre) {
@@ -1489,7 +1539,7 @@ try {
                     $row.Outcome = 'NO BASELINE - POST report only'; $row.State = 'NOBASE'
                     $row.ShortHtml = (@(
                         "<h1>$(Enc $t.Instance)</h1>"
-                        "<div class='banner' style='background:#fff3cd'>NO BASELINE - no PRE snapshot found for this instance, so nothing could be compared. Current state: $crit critical, $warn warning(s).</div>"
+                        "<div class='banner' style='background:#fff3cd'>NO BASELINE - $(if ($preErr) { Enc $preErr } else { 'no PRE snapshot found for this instance' }), so nothing could be compared. Current state: $crit critical, $warn warning(s).</div>"
                         "<h3>Needs attention now ($($issues.Count))</h3>"
                         [string](ConvertTo-HtmlTable $issues $issueCols '' 'severity')
                     ) -join '')
@@ -1526,10 +1576,17 @@ try {
             mail   = @($mailCandidates | ForEach-Object { & $plain $_ })
             failback = @($script:FailbackResults | ForEach-Object { & $plain $_ })
         }
-        [System.IO.File]::WriteAllText($HandOff, (ConvertTo-Json -InputObject $payload -Depth 6 -Compress), [System.Text.Encoding]::UTF8)
-        $handedOff = $true
-        $summary = @($summary | Where-Object { $_.State -ne 'RETRY' })
-        Write-Step "`n$($retryRows.Count) instance(s) could not be checked as $me - the original window retries them as the RDP user and sends the combined report." 'Yellow' 
+        try {
+            [System.IO.File]::WriteAllText($HandOff, (ConvertTo-Json -InputObject $payload -Depth 6 -Compress), [System.Text.Encoding]::UTF8)
+            $handedOff = $true
+            $summary = @($summary | Where-Object { $_.State -ne 'RETRY' })
+            Write-Step "`n$($retryRows.Count) instance(s) could not be checked as $me - the original window retries them as the RDP user and sends the combined report." 'Yellow'
+        }
+        catch {
+            # FAIL-SAFE: can't hand back - report those instances as failed and finish here
+            Write-Step "WARNING: could not hand the instances back to the original window ($($_.Exception.Message)) - finishing the report here." 'Yellow'
+            foreach ($r in $retryRows) { $r.State = 'FAILED'; $r.Outcome = "FAILED: $($r.Outcome)" }
+        }
     }
 
     if (-not $handedOff) {
@@ -1570,75 +1627,99 @@ try {
     $footer = "<p style='color:#888;font-size:11px;margin-top:24px'>Invoke-PrePostCheck.ps1 $(Enc $ToolVersion) &nbsp;|&nbsp; HC_Snapshot.sql $(Enc $sqlVersion) &nbsp;|&nbsp; $(Enc $env:COMPUTERNAME) &nbsp;|&nbsp; settings: $(Enc $(if ($script:SettingsUsed) { 'settings.psd1' } else { 'built-in defaults' }))</p>"
     $combinedHtml = [string]$HtmlHead + $header + (($summary | ForEach-Object { $_.FullHtml }) -join "<hr style='margin:30px 0'>") + $footer + '</body></html>'
     $combinedFile = Join-Path $Config.ReportsFolder ("{0}_{1}_{2}_{3}.html" -f (Get-SafeFileName $env:COMPUTERNAME), $Phase, $Ticket, (Get-Date -Format 'yyyyMMdd_HHmm'))
-    [System.IO.File]::WriteAllText($combinedFile, $combinedHtml, [System.Text.Encoding]::UTF8)
+    try { [System.IO.File]::WriteAllText($combinedFile, $combinedHtml, [System.Text.Encoding]::UTF8) }
+    catch {
+        # FAIL-SAFE: never lose the report
+        $alt = Join-Path $env:TEMP ('DBA_PrePostCheck\Reports\' + (Split-Path $combinedFile -Leaf))
+        Write-Step "WARNING: could not write $combinedFile ($($_.Exception.Message)) - writing it to $alt" 'Yellow'
+        try { New-Item -ItemType Directory -Path (Split-Path $alt) -Force | Out-Null } catch { }
+        [System.IO.File]::WriteAllText($alt, $combinedHtml, [System.Text.Encoding]::UTF8)
+        $combinedFile = $alt
+    }
     Write-Step "`nCombined report: $combinedFile" 'Green'
 
     $subject = "[$tag] $($Config.ReportTitle) [$Ticket] - $env:COMPUTERNAME - $($summary.Count) instance(s)"
-    $sender = @($mailCandidates | Sort-Object @{ Expression = { -not $_.Local } }) | Select-Object -First 1
-    if (-not $sender) {
+    # local instances first; each instance once
+    $senders = @(); $seenSender = @{}
+    foreach ($m in @($mailCandidates | Sort-Object @{ Expression = { -not ($_.Local -eq $true -or [string]$_.Local -eq 'True') } })) {
+        if ($m -and $m.Instance -and -not $seenSender.ContainsKey([string]$m.Instance)) { $seenSender[[string]$m.Instance] = $true; $senders += $m }
+    }
+    if (-not $senders) {
         $mailStatus = 'Not sent - no instance with Database Mail'
         if (-not $Config.AutoSetupDbMail) { $mailStatus += ' (auto-setup is off: AutoSetupDbMail = $false)' }
         elseif ($script:DbMailNotes.Count -gt 0) { $mailStatus += ' (auto-setup: ' + (($script:DbMailNotes.Keys | ForEach-Object { "$_ - $($script:DbMailNotes[$_])" }) -join '; ') + ')' }
         Write-Step 'No instance has Database Mail configured/enabled - email not sent. Open the combined report instead.' 'Yellow'
     }
     else {
-        $c = $null
-        try {
-            $c = (Open-SqlConnection $sender.Instance).Connection
-            $shortHtml = [string]$HtmlHead + $header + (($summary | ForEach-Object { $_.ShortHtml }) -join "<hr style='margin:30px 0'>")
-            $sizeBytes = (Get-Item -LiteralPath $combinedFile).Length
-            $maxBytes = 0
-            try { $maxBytes = [int64](Invoke-Scalar $c "SELECT CAST(paramvalue AS bigint) FROM msdb.dbo.sysmail_configuration WHERE paramname = N'MaxFileSize';") } catch { }
-            $attach = $Config.AttachReport -and ($maxBytes -le 0 -or $sizeBytes -le $maxBytes)
-            if ($Config.AttachReport -and -not $attach) { Write-Step ("Report is {0:N0} KB, above Database Mail MaxFileSize ({1:N0} KB) - sending it in the email body instead." -f ($sizeBytes / 1KB), ($maxBytes / 1KB)) 'Yellow' }
-            $mailId = Find-QueuedMail $c $subject
-            if ($mailId) {
-                $mailStatus = 'Already queued by this run (not sent again)'
-                Write-Step "This report was already queued (mailitem_id $mailId) - not sending it again." 'Yellow'
-            }
-            if ($attach -and -not $mailId) {
-                try {
-                    $body = $shortHtml + "<p style='color:#555'>The full report for every instance is attached: $(Enc (Split-Path $combinedFile -Leaf))</p>" + $footer + '</body></html>'
-                    $mailId = Send-DbMail $c $sender.Profile $subject $body $importance $combinedFile
-                    $mailStatus = 'Queued with attachment'
+        $sendErrors = @(); $mailId = $null
+        $shortHtml = [string]$HtmlHead + $header + (($summary | ForEach-Object { $_.ShortHtml }) -join "<hr style='margin:30px 0'>")
+        foreach ($sender in $senders) {
+            $c = $null; $mailId = $null
+            try {
+                $c = (Open-SqlConnection $sender.Instance).Connection
+                $sizeBytes = (Get-Item -LiteralPath $combinedFile).Length
+                $maxBytes = 0
+                try { $maxBytes = [int64](Invoke-Scalar $c "SELECT CAST(paramvalue AS bigint) FROM msdb.dbo.sysmail_configuration WHERE paramname = N'MaxFileSize';") } catch { }
+                $attach = $Config.AttachReport -and ($maxBytes -le 0 -or $sizeBytes -le $maxBytes)
+                if ($Config.AttachReport -and -not $attach) { Write-Step ("Report is {0:N0} KB, above Database Mail MaxFileSize ({1:N0} KB) - sending it in the email body instead." -f ($sizeBytes / 1KB), ($maxBytes / 1KB)) 'Yellow' }
+                $mailId = Find-QueuedMail $c $subject
+                if ($mailId) {
+                    $mailStatus = 'Queued already by this run (not sent again)'
+                    Write-Step "This report was already queued (mailitem_id $mailId) - not sending it again." 'Yellow'
                 }
-                catch {
-                    # sp_send_dbmail can queue the email and still return an error - don't send a second copy then
-                    $mailId = Find-QueuedMail $c $subject
-                    if ($mailId) {
+                if ($attach -and -not $mailId) {
+                    try {
+                        $body = $shortHtml + "<p style='color:#555'>The full report for every instance is attached: $(Enc (Split-Path $combinedFile -Leaf))</p>" + $footer + '</body></html>'
+                        $mailId = Send-DbMail $c $sender.Profile $subject $body $importance $combinedFile
                         $mailStatus = 'Queued with attachment'
-                        Write-Step "sp_send_dbmail reported: $($_.Exception.Message) - but the email was queued (mailitem_id $mailId), so it is not sent again." 'Yellow'
                     }
-                    else {
-                        Write-Step "Attachment not possible ($($_.Exception.Message)) - sending the full report in the email body instead." 'Yellow'
-                        Write-Step '  (the SQL Server service account must be able to read the Reports folder on a local disk)' 'DarkGray'
+                    catch {
+                        # sp_send_dbmail can queue the email and still return an error - don't send a second copy then
+                        $mailId = Find-QueuedMail $c $subject
+                        if ($mailId) {
+                            $mailStatus = 'Queued with attachment'
+                            Write-Step "sp_send_dbmail reported: $($_.Exception.Message) - but the email was queued (mailitem_id $mailId), so it is not sent again." 'Yellow'
+                        }
+                        else {
+                            Write-Step "Attachment not possible ($($_.Exception.Message)) - sending the full report in the email body instead." 'Yellow'
+                            Write-Step '  (the SQL Server service account must be able to read the Reports folder on a local disk)' 'DarkGray'
+                        }
                     }
                 }
+                if (-not $mailId) {
+                    # report in the body - without the data/log file list, which stays in the report file on the VM
+                    $bodyHtml = [string]$HtmlHead + $header + (($summary | ForEach-Object { if ($_.BodyHtml) { $_.BodyHtml } else { $_.ShortHtml } }) -join "<hr style='margin:30px 0'>") `
+                              + "<p style='color:#555'>Data &amp; log file details are in the report file on $(Enc $env:COMPUTERNAME): $(Enc $combinedFile)</p>" + $footer + '</body></html>'
+                    try { $mailId = Send-DbMail $c $sender.Profile $subject $bodyHtml $importance }
+                    catch { $mailId = Find-QueuedMail $c $subject; if (-not $mailId) { throw } }
+                    $mailStatus = 'Queued (report in body, file list in the report file)'
+                }
             }
-            if (-not $mailId) {
-                # report in the body - without the data/log file list, which stays in the report file on the VM
-                $bodyHtml = [string]$HtmlHead + $header + (($summary | ForEach-Object { if ($_.BodyHtml) { $_.BodyHtml } else { $_.ShortHtml } }) -join "<hr style='margin:30px 0'>") `
-                          + "<p style='color:#555'>Data &amp; log file details are in the report file on $(Enc $env:COMPUTERNAME): $(Enc $combinedFile)</p>" + $footer + '</body></html>'
-                $mailId = Send-DbMail $c $sender.Profile $subject $bodyHtml $importance
-                $mailStatus = 'Queued (report in body, file list in the report file)'
+            catch {
+                $msg = if ($_.Exception.InnerException) { $_.Exception.InnerException.Message } else { $_.Exception.Message }
+                $sendErrors += "$($sender.Instance): $msg"
+                Write-Step "WARNING: email could not be sent via $($sender.Instance) - $msg$(if ($senders.Count -gt 1) { ' - trying the next instance with Database Mail' })" 'Yellow'
+                if ($c) { try { $c.Dispose() } catch { } }
+                $mailId = $null; continue
             }
             Write-Step "Email queued   : mailitem_id $mailId via $($sender.Instance) / profile '$($sender.Profile)'" 'Green'
-
-            Write-Step "Waiting $($Config.MailCheckDelaySec)s to check Database Mail delivery..."
-            Start-Sleep -Seconds $Config.MailCheckDelaySec
-            $q = @"
+            # delivery check: information only - a failure here never re-sends the email
+            try {
+                Write-Step "Waiting $($Config.MailCheckDelaySec)s to check Database Mail delivery..."
+                Start-Sleep -Seconds $Config.MailCheckDelaySec
+                $q = @"
 SELECT a.sent_status + CASE WHEN a.sent_status = 'failed'
        THEN ' - ' + ISNULL((SELECT TOP (1) LEFT(l.description, 200) FROM msdb.dbo.sysmail_event_log l WHERE l.mailitem_id = a.mailitem_id ORDER BY l.log_id DESC), '') ELSE '' END
 FROM msdb.dbo.sysmail_allitems AS a WHERE a.mailitem_id = @id;
 "@
-            $st = Invoke-Scalar $c $q @{ '@id' = $mailId }
-            $mailStatus = "$mailStatus - " + $(if ($null -eq $st -or $st -is [DBNull]) { 'status not found' } else { [string]$st })
+                $st = Invoke-Scalar $c $q @{ '@id' = $mailId }
+                $mailStatus = "$mailStatus - " + $(if ($null -eq $st -or $st -is [DBNull]) { 'status not found' } else { [string]$st })
+            }
+            catch { $mailStatus = "$mailStatus - delivery status not checked ($($_.Exception.Message))" }
+            finally { if ($c) { try { $c.Dispose() } catch { } } }
+            break
         }
-        catch {
-            $mailStatus = 'Send failed: ' + $_.Exception.Message
-            Write-Step "WARNING: email not sent - $($_.Exception.Message)" 'Yellow'
-        }
-        finally { if ($c) { $c.Dispose() } }
+        if (-not $mailId) { $mailStatus = 'Send failed: ' + ($sendErrors -join ' | ') }
     }
     }   # end if (-not $handedOff)
 }

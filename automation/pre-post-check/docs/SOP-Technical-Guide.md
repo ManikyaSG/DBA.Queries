@@ -1,10 +1,10 @@
 # PRE / POST Change Check – SOP and Technical Guide
 
-Last updated: Dec 10, 2026 · Version 1.2.0
+Last updated: Dec 10, 2026 · Version 1.2.1
 
 ## 1. Purpose and scope
 
-This is the standard procedure for checking SQL Server before and after a change with the PRE / POST Change Check (v1.2.0). It is also the handover (KT) document for DBAs who support or change the tool. The code lives in [DBA.Queries / automation/pre-post-check](https://github.com/ManikyaSG/DBA.Queries/tree/main/automation/pre-post-check); the [README](../README.md) has the full list of what is compared.
+This is the standard procedure for checking SQL Server before and after a change with the PRE / POST Change Check (v1.2.1). It is also the handover (KT) document for DBAs who support or change the tool. The code lives in [DBA.Queries / automation/pre-post-check](https://github.com/ManikyaSG/DBA.Queries/tree/main/automation/pre-post-check); the [README](../README.md) has the full list of what is compared.
 
 **In scope:** SQL Server 2016–2025 on Windows VMs (including Always On AGs and FCIs), plus SSIS, SSRS and SSAS where they are installed.
 
@@ -225,6 +225,10 @@ Only the settings you put in `settings.psd1` change; the rest use these defaults
 
 | Symptom | Cause and fix |
 | --- | --- |
+| Issue `<area> / not checked - Could not read (...)` | The account had no permission for that part of the check (for example the error log needs securityadmin or sysadmin). The rest of the snapshot is complete. Grant the permission, or accept the gap. |
+| Email status `Send failed: <instance>: ... \| <instance>: ...` | Every instance with Database Mail on the VM was tried and each error is listed. Fix Database Mail on one of them; the report file is in `Reports\` (or `%TEMP%\DBA_PrePostCheck\Reports\`). |
+| `FAILED: PRE checked but snapshot could not be saved` | Neither `Snapshots\` nor `%TEMP%` was writable. Fix the folder permissions and run PRE again. |
+| POST `NO BASELINE - PRE file ... could not be read` | The PRE file is damaged or incomplete. Compare by hand with the PRE report, or run PRE again before the next change. |
 | AG failback `SKIPPED - cannot connect to <replica>` | Your account can't reach that replica's SQL instance from this VM (firewall, name, or login). Fail the AG back by hand and run POST again. |
 | AG failback `SKIPPED - … ASYNCHRONOUS_COMMIT` | The PRE primary is in asynchronous-commit mode, so a no-data-loss failover isn't possible. Switch it to synchronous commit, or fail back by hand. |
 | AG failback `SKIPPED - … not SYNCHRONIZED after 10 min` | The PRE primary is still catching up. Check send / redo queues, then run POST again (it only fails back what isn't back yet). |
@@ -305,4 +309,5 @@ Only the settings you put in `settings.psd1` change; the rest use these defaults
 - SSIS / SSRS / SSAS Windows services are read only on the VM the tool runs on, not for `ExtraInstances`.
 - A remote SSRS catalog database is not seen.
 - Without a PRE, POST can only report the current state.
-- It reports and never fixes. Database Mail setup is the one place it changes SQL Server, and it can be turned off.
+- It reports and never fixes. The only places it changes SQL Server are the Database Mail setup and the POST AG failback; both can be turned off.
+- The fail-safes (README, *Fail-safes*) make problems visible and keep the run going. They cannot fix a server that is down, a missing login, or no Database Mail on the VM.

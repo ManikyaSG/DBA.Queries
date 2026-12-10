@@ -1,6 +1,6 @@
 # SQL Server PRE / POST Change Check – Leadership Overview
 
-Last updated: Dec 10, 2026 · Version 1.2.0
+Last updated: Dec 10, 2026 · Version 1.2.1
 
 ## Summary
 

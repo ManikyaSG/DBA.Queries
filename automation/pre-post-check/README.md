@@ -151,6 +151,24 @@ For the SSIS / SSRS / SSAS sections it also needs:
 | Execution policy error despite `-ExecutionPolicy Bypass` | Group Policy enforces signing. Sign the script, or ask for an exception for the folder. If the files were downloaded, run `Unblock-File .\*.ps1` once. |
 | Window closes immediately | Run `Run-PrePostCheck.bat` from a `cmd` window to see the error. The log is in `Logs\`. |
 
+## Fail-safes
+
+The run is built so that a problem is reported, not fatal. Nothing is ever forced or run twice.
+
+| If this fails | The run does this |
+|---|---|
+| A start-up step in the visible window (prompts, run-as launch) | Continues in the same window with your keyed-in account, then the RDP account. If the hidden window already started, it waits for it and never runs the check a second time. |
+| One part of `HC_Snapshot.sql` (no permission on error log, msdb, disks, AG / cluster DMVs, trace flags, services, certificates) | That part is skipped and a *not checked* warning with the SQL error is added. The rest of the snapshot is kept. |
+| The snapshot query as a whole (dropped connection, deadlock) | Retried once on a new connection (not after a timeout). If it fails again, that instance is reported as FAILED and the others continue. |
+| Saving a snapshot to `Snapshots\` | Saved to `%TEMP%\DBA_PrePostCheck\Snapshots\<ticket>`. If that also fails, a PRE is reported as FAILED (so nobody relies on it) and the report is still sent. |
+| Reading the PRE file in POST (damaged or incomplete) | That instance is reported as NO BASELINE with the reason, not as a failure. |
+| Writing the combined report to `Reports\` | Written to `%TEMP%\DBA_PrePostCheck\Reports\`. |
+| Sending the email from one instance | Tries every other instance with Database Mail on this VM, local ones first. An email that was queued is never sent again. A failed delivery check doesn't count as a failed send. |
+| Handing instances back from the hidden window | Those instances are reported as FAILED and the hidden window finishes and sends the report itself. |
+| AG failback | Each AG is handled on its own. Anything not safe is SKIPPED with the reason (see *AG failback in POST*). |
+
+Things the script cannot fix by itself are listed in the report and the email: a server that is down, an account without a login, no Database Mail anywhere on the VM, or a Group Policy that blocks PowerShell.
+
 ## Cleanup
 
 Every run first deletes files older than **48 hours** from `Reports\` and `Logs\`, and from `Snapshots\` once a ticket has its **POST**. A PRE still waiting for its POST is kept for **7 days**, so a change done later can still be compared. Change this with `CleanupHours` (`0` turns it off) and `KeepPreWithoutPostDays` in `settings.psd1`.
