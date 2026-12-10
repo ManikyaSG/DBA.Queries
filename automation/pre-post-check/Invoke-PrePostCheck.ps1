@@ -58,7 +58,7 @@ param(
     [string]   $BaselineFallback = 'Ask'   # POST without a PRE for the ticket: use the instance's latest PRE? (asked before the run)
 )
 
-$ToolVersion = '1.0.0'               # shown in the report / email footer; keep the same as --@version in HC_Snapshot.sql
+$ToolVersion = '1.1.0'               # shown in the report / email footer; keep the same as --@version in HC_Snapshot.sql
 
 # =============================================================================
 #  DEFAULT SETTINGS
@@ -91,6 +91,10 @@ $Config = @{
     AttachReport          = $true    # attach the combined HTML report to the email (falls back to the email body)
     CleanupHours          = 48       # every run deletes Reports / Logs / finished Snapshots older than this (0 = off)
     KeepPreWithoutPostDays = 7       # a PRE still waiting for its POST is kept this long
+    FailbackAGs           = $true    # POST: before the snapshot, fail each AG back to the primary recorded in this ticket's PRE
+    FailbackDryRun        = $false   # $true = only show which AGs would be failed back, change nothing
+    FailbackSyncWaitMin   = 10       # wait up to this long for the PRE primary to be SYNCHRONIZED before failing over
+    FailbackResyncWaitMin = 10       # after the failover, wait up to this long for the AG to resynchronize
 }
 
 $ErrorActionPreference = 'Stop'
@@ -300,6 +304,151 @@ function Get-SnapshotMeta($File) {
     return @{ ticket = '?'; taken_at = '?'; taken_by = '?' }
 }
 
+# ---- AG failback (POST) ----
+# Before the POST snapshot, every AG whose primary is not the replica recorded as primary in THIS ticket's
+# PRE is failed back to it: a planned failover without data loss only (target synchronous-commit and
+# SYNCHRONIZED; never forced), run on the PRE primary, as your account (hidden window only). An AG already
+# on its PRE primary is left alone, so POST can run on every VM of the cluster.
+function Get-SqlRow($Connection, [string]$Query, [hashtable]$Params = @{}) {
+    $cmd = $Connection.CreateCommand(); $cmd.CommandText = $Query; $cmd.CommandTimeout = 60
+    foreach ($k in $Params.Keys) { [void]$cmd.Parameters.AddWithValue($k, $Params[$k]) }
+    $r = $cmd.ExecuteReader()
+    try {
+        if (-not $r.Read()) { return $null }
+        $h = @{}; for ($i = 0; $i -lt $r.FieldCount; $i++) { $h[$r.GetName($i)] = if ($r.IsDBNull($i)) { '' } else { $r.GetValue($i) } }
+        return $h
+    }
+    finally { $r.Close() }
+}
+
+function Get-PreAgPrimaries($Targets) {
+    # AG name -> primary replica recorded in this ticket's PRE (a PRE taken under another ticket is not used)
+    $map = [ordered]@{}
+    foreach ($t in @($Targets)) {
+        $p = Find-PreSnapshot $t.Instance
+        if (-not $p -or -not $p.SameTicket) { continue }
+        try { $snap = $Json.DeserializeObject([System.IO.File]::ReadAllText($p.File.FullName)) } catch { continue }
+        foreach ($r in @(Get-Rows $snap 'ag_replicas')) {
+            $ag = Get-Val $r 'ag_name'; $prim = Get-Val $r 'primary_replica'
+            if ($ag -and $prim -and -not $map.Contains($ag)) { $map[$ag] = [pscustomobject]@{ AG = $ag; PrePrimary = $prim; PreFrom = $t.Instance } }
+        }
+    }
+    return $map
+}
+
+function Get-AgFailbackState($Connection, [string]$Ag) {
+    # The AG as seen from this replica: current primary, this replica's role / commit mode, its databases' sync state
+    $ct = Invoke-Scalar $Connection "SELECT COL_LENGTH('sys.availability_groups', 'cluster_type_desc');"
+    $ctCol = if ($null -ne $ct -and $ct -isnot [DBNull]) { 'ag.cluster_type_desc' } else { "N'WSFC'" }
+    $q = @"
+SELECT TOP (1) ISNULL(ags.primary_replica, N'') AS primary_replica, CAST(ag.is_distributed AS int) AS is_distributed,
+       $ctCol AS cluster_type, ISNULL(lrs.role_desc, N'') AS local_role, ISNULL(lar.availability_mode_desc, N'') AS local_mode,
+       (SELECT COUNT(*) FROM sys.dm_hadr_database_replica_states AS d WHERE d.group_id = ag.group_id AND d.is_local = 1) AS local_dbs,
+       (SELECT COUNT(*) FROM sys.dm_hadr_database_replica_states AS d WHERE d.group_id = ag.group_id AND d.is_local = 1
+          AND d.synchronization_state_desc = 'SYNCHRONIZED' AND d.is_suspended = 0) AS local_synced
+FROM sys.availability_groups AS ag
+LEFT JOIN sys.dm_hadr_availability_group_states AS ags ON ags.group_id = ag.group_id
+LEFT JOIN sys.dm_hadr_availability_replica_states AS lrs ON lrs.group_id = ag.group_id AND lrs.is_local = 1
+LEFT JOIN sys.availability_replicas AS lar ON lar.replica_id = lrs.replica_id
+WHERE ag.name = @ag;
+"@
+    return (Get-SqlRow $Connection $q @{ '@ag' = $Ag })
+}
+
+function Invoke-OneAgFailback($Ag) {
+    $res = [ordered]@{ AG = $Ag.AG; 'PRE primary' = $Ag.PrePrimary; 'Primary before' = ''; Result = ''; Detail = ''; status = 'OK' }
+    $done = {
+        param($Result, $Detail, $Status)
+        $res.Result = $Result; $res.Detail = $Detail; $res.status = $Status
+        $color = switch ($Status) { 'CRITICAL' { 'Red' } 'WARNING' { 'Yellow' } default { 'Green' } }
+        Write-Step ("  {0}: {1}{2}" -f $Ag.AG, $Result, $(if ($Detail) { " - $Detail" })) $color
+        return [pscustomobject]$res
+    }
+    $target = $Ag.PrePrimary
+    $conn = New-SqlConnection $target
+    try { $conn.Open() }
+    catch { $conn.Dispose(); return (& $done 'SKIPPED' "cannot connect to $target as $($env:USERDOMAIN)\$($env:USERNAME): $($_.Exception.Message)" 'WARNING') }
+    try {
+        $st = Get-AgFailbackState $conn $Ag.AG
+        if (-not $st) { return (& $done 'SKIPPED' "AG not found on $target" 'WARNING') }
+        $before = [string]$st.primary_replica; $res.'Primary before' = $before
+        if ([int]$st.is_distributed -eq 1) { return (& $done 'SKIPPED' 'distributed AG - not handled' 'INFO') }
+        if ([string]$st.cluster_type -in @('NONE', 'EXTERNAL')) { return (& $done 'SKIPPED' "cluster type $($st.cluster_type) (read-scale / external) - not handled" 'INFO') }
+        if ($st.local_role -eq 'PRIMARY' -or $before -eq $target) { return (& $done 'ALREADY ON PRE PRIMARY' '' 'OK') }
+        if ($st.local_role -ne 'SECONDARY') { return (& $done 'SKIPPED' "$target is not a connected secondary (role '$($st.local_role)')" 'WARNING') }
+        if ($st.local_mode -ne 'SYNCHRONOUS_COMMIT') { return (& $done 'SKIPPED' "$target is $($st.local_mode) - only a failover without data loss is done here; fail back by hand" 'WARNING') }
+
+        # wait until the PRE primary is SYNCHRONIZED (no data loss)
+        $deadline = (Get-Date).AddMinutes([double]$Config.FailbackSyncWaitMin); $shown = ''; $shownAt = [datetime]::MinValue
+        while ([int]$st.local_synced -lt [int]$st.local_dbs -and -not $Config.FailbackDryRun -and (Get-Date) -lt $deadline) {
+            $now = "$($st.local_synced) of $($st.local_dbs)"
+            if ($now -ne $shown -or ((Get-Date) - $shownAt).TotalSeconds -ge 60) {
+                Write-Step ("  {0}: waiting for {1} to be SYNCHRONIZED ({2} databases)..." -f $Ag.AG, $target, $now) 'DarkGray'
+                $shown = $now; $shownAt = Get-Date
+            }
+            Start-Sleep -Seconds 15
+            $st = Get-AgFailbackState $conn $Ag.AG
+        }
+        $synced = [int]$st.local_synced -ge [int]$st.local_dbs
+        if ($Config.FailbackDryRun) {
+            $note = if ($synced) { '' } else { " (now $($st.local_synced) of $($st.local_dbs) databases SYNCHRONIZED - it would wait up to $($Config.FailbackSyncWaitMin) min)" }
+            return (& $done 'DRY RUN' "would fail over $before -> $target$note" 'INFO')
+        }
+        if (-not $synced) { return (& $done 'SKIPPED' "$target not SYNCHRONIZED after $($Config.FailbackSyncWaitMin) min ($($st.local_synced) of $($st.local_dbs) databases) - not failed over" 'WARNING') }
+
+        # planned failover, run on the target replica
+        Write-Step ("  {0}: failing over {1} -> {2} ..." -f $Ag.AG, $before, $target) 'Yellow'
+        try {
+            $cmd = $conn.CreateCommand(); $cmd.CommandTimeout = 600
+            $cmd.CommandText = 'ALTER AVAILABILITY GROUP [' + ($Ag.AG -replace '\]', ']]') + '] FAILOVER;'
+            [void]$cmd.ExecuteNonQuery()
+        }
+        catch {
+            $err = if ($_.Exception.InnerException) { $_.Exception.InnerException.Message } else { $_.Exception.Message }
+            $st = Get-AgFailbackState $conn $Ag.AG
+            if ($st -and $st.local_role -eq 'PRIMARY') { return (& $done 'ALREADY ON PRE PRIMARY' 'failed back at the same time by another run' 'OK') }
+            return (& $done 'FAILED' "failover $before -> $target failed: $err" 'CRITICAL')
+        }
+        $until = (Get-Date).AddSeconds(60)
+        do { $st = Get-AgFailbackState $conn $Ag.AG; if ($st.local_role -eq 'PRIMARY') { break }; Start-Sleep -Seconds 3 } while ((Get-Date) -lt $until)
+        if ($st.local_role -ne 'PRIMARY') { return (& $done 'FAILED' "failover command finished but $target is $($st.local_role), not PRIMARY" 'CRITICAL') }
+
+        # wait for every database copy to resynchronize (synchronous replicas SYNCHRONIZED, asynchronous SYNCHRONIZING)
+        $q = @"
+SELECT COUNT(*) FROM sys.dm_hadr_database_replica_states AS d
+JOIN sys.availability_replicas AS ar ON ar.replica_id = d.replica_id
+JOIN sys.availability_groups AS ag ON ag.group_id = d.group_id
+WHERE ag.name = @ag AND (d.is_suspended = 1 OR NOT (
+      (ar.availability_mode_desc = 'SYNCHRONOUS_COMMIT' AND d.synchronization_state_desc = 'SYNCHRONIZED')
+   OR (ar.availability_mode_desc <> 'SYNCHRONOUS_COMMIT' AND d.synchronization_state_desc IN ('SYNCHRONIZING', 'SYNCHRONIZED'))));
+"@
+        $t0 = Get-Date; $deadline = $t0.AddMinutes([double]$Config.FailbackResyncWaitMin); $bad = -1; $shown = -1; $shownAt = [datetime]::MinValue
+        while ($true) {
+            $bad = [int](Invoke-Scalar $conn $q @{ '@ag' = $Ag.AG })
+            if ($bad -eq 0 -or (Get-Date) -ge $deadline) { break }
+            if ($bad -ne $shown -or ((Get-Date) - $shownAt).TotalSeconds -ge 60) {
+                Write-Step ("  {0}: waiting for the AG to resynchronize ({1} database copies not yet)..." -f $Ag.AG, $bad) 'DarkGray'
+                $shown = $bad; $shownAt = Get-Date
+            }
+            Start-Sleep -Seconds 10
+        }
+        $secs = [int]((Get-Date) - $t0).TotalSeconds
+        if ($bad -eq 0) { return (& $done 'FAILED BACK' "$before -> $target, resynchronized after $secs s" 'OK') }
+        return (& $done 'FAILED BACK' "$before -> $target, but $bad database copies are not synchronized after $($Config.FailbackResyncWaitMin) min" 'WARNING')
+    }
+    catch { return (& $done 'FAILED' $_.Exception.Message 'CRITICAL') }
+    finally { $conn.Dispose() }
+}
+
+function Invoke-AgFailback($Targets) {
+    $pre = Get-PreAgPrimaries $Targets
+    if ($pre.Count -eq 0) { return @() }
+    Write-Step ("`n=== AG failback to the primaries recorded in PRE ({0} AG(s)){1} ===" -f $pre.Count, $(if ($Config.FailbackDryRun) { ' - DRY RUN, nothing is changed' })) 'Green'
+    $out = @()
+    foreach ($ag in @($pre.Values)) { $out += Invoke-OneAgFailback $ag }
+    return $out
+}
+
 function Get-SqlFilePath {
     if ($SqlFile) { return (Resolve-Path $SqlFile).Path }
     $c = Join-Path $PSScriptRoot 'HC_Snapshot.sql'
@@ -407,6 +556,7 @@ $script:ImpIdentity = $null
 $script:ImpUser     = $null
 $script:RetryErrors = $null   # set in the original window when the run-as window hands instances back
 $script:HandOffRows = $null
+$script:FailbackResults = @()
 $script:HandOffMail = $null
 $script:RunStart = Get-Date           # used to avoid sending the same report twice
 $script:DbMailNotes = [ordered]@{}   # instance -> why Database Mail auto-setup didn't give a usable profile
@@ -982,6 +1132,7 @@ if (-not $Inner) {
                 # FAIL-SAFE: re-check only the instances your account could not use, as the RDP user
                 $script:HandOffRows = @($ho['rows'] | ForEach-Object { New-Object psobject -Property $_ })
                 $script:HandOffMail = @($ho['mail'] | ForEach-Object { New-Object psobject -Property $_ })
+                if ($ho['failback']) { $script:FailbackResults = @($ho['failback'] | ForEach-Object { New-Object psobject -Property $_ }) }
                 $script:RetryErrors = @{}
                 foreach ($r in $ho['retry']) { $script:RetryErrors[[string]$r['Instance']] = [string]$r['Error'] }
                 $script:KeyedUser = [string]$ho['user']
@@ -1064,6 +1215,23 @@ try {
     $issueCols = @('severity', 'area', 'item', 'detail')
     $mailCandidates = @()      # instances with a usable Database Mail profile (local ones first)
     if ($script:HandOffMail) { $mailCandidates = @($script:HandOffMail) }
+
+    # POST: fail the AGs back to the primaries recorded in this ticket's PRE, BEFORE the POST snapshot.
+    # Only as your account (the hidden Secondary Logon window); the fail-safe in this window never fails over.
+    if ($Phase -eq 'POST' -and $Config.FailbackAGs -and -not $script:RetryErrors) {
+        if ($Inner) {
+            try { $script:FailbackResults = @(Invoke-AgFailback $targets) }
+            catch {
+                Write-Step "WARNING: AG failback stopped: $($_.Exception.Message)" 'Yellow'
+                $script:FailbackResults = @([pscustomobject]@{ AG = '(all)'; 'PRE primary' = ''; 'Primary before' = ''; Result = 'FAILED'; Detail = $_.Exception.Message; status = 'CRITICAL' })
+            }
+        }
+        elseif ((Get-PreAgPrimaries $targets).Count -gt 0) {
+            $why = 'AG failback runs only as your account (Secondary Logon window); this run is the fail-safe - fail the AGs back by hand or with the AG failover tool, then run POST again'
+            Write-Step "WARNING: $why" 'Yellow'
+            $script:FailbackResults = @([pscustomobject]@{ AG = '(all)'; 'PRE primary' = ''; 'Primary before' = ''; Result = 'SKIPPED'; Detail = $why; status = 'WARNING' })
+        }
+    }
 
     foreach ($t in $targets) {
         $row = [ordered]@{ Instance = $t.Instance; ConnectedAs = ''; Outcome = ''; State = ''; Unexpected = ''; NewProblems = ''; Expected = ''; Baseline = ''; ShortHtml = ''; FullHtml = ''; BodyHtml = '' }
@@ -1279,6 +1447,7 @@ try {
             rows   = @($summary | Where-Object { $_.State -ne 'RETRY' } | ForEach-Object { & $plain $_ })
             retry  = @($retryRows | ForEach-Object { @{ Instance = [string]$_.Instance; Error = [string]$_.Outcome } })
             mail   = @($mailCandidates | ForEach-Object { & $plain $_ })
+            failback = @($script:FailbackResults | ForEach-Object { & $plain $_ })
         }
         [System.IO.File]::WriteAllText($HandOff, (ConvertTo-Json -InputObject $payload -Depth 6 -Compress), [System.Text.Encoding]::UTF8)
         $handedOff = $true
@@ -1319,6 +1488,7 @@ try {
         "<div>Ticket: <b>$(Enc $Ticket)</b> &nbsp;|&nbsp; Run by: $(Enc $me) &nbsp;|&nbsp; $(Get-Date -Format 'yyyy-MM-dd HH:mm') &nbsp;|&nbsp; Instances: $($summary.Count)</div>"
         '<h3>Summary</h3>'
         [string](ConvertTo-HtmlTable $summaryRows $summaryCols '' 'status')
+        $(if (@($script:FailbackResults).Count) { '<h3>AG failback to the PRE primaries (before the POST snapshot)</h3>' + [string](ConvertTo-HtmlTable $script:FailbackResults @('AG', 'PRE primary', 'Primary before', 'Result', 'Detail') '' 'status') })
     ) -join '')
     $footer = "<p style='color:#888;font-size:11px;margin-top:24px'>Invoke-PrePostCheck.ps1 $(Enc $ToolVersion) &nbsp;|&nbsp; HC_Snapshot.sql $(Enc $sqlVersion) &nbsp;|&nbsp; $(Enc $env:COMPUTERNAME) &nbsp;|&nbsp; settings: $(Enc $(if ($script:SettingsUsed) { 'settings.psd1' } else { 'built-in defaults' }))</p>"
     $combinedHtml = [string]$HtmlHead + $header + (($summary | ForEach-Object { $_.FullHtml }) -join "<hr style='margin:30px 0'>") + $footer + '</body></html>'

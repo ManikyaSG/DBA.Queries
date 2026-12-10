@@ -1,6 +1,6 @@
 # SQL Server PRE / POST Change Check – Leadership Overview
 
-Last updated: Nov 27, 2026 · Version 1.0.0
+Last updated: Dec 10, 2026 · Version 1.1.0
 
 ## Summary
 
@@ -24,7 +24,7 @@ The DBA logs on to the VM, double-clicks one file and picks an option:
 | Option | What it does for us |
 | --- | --- |
 | 1. PRE | Before the change: takes a full snapshot of every SQL instance on the VM, stores it on the VM and emails a "PRE captured" report as the baseline. |
-| 2. POST | After the change: takes the same snapshot, compares it with the PRE of the same change ticket and emails the verdict. |
+| 2. POST | After the change: first moves every Always On AG back to the server that was primary before the change (a planned failover without data loss), then takes the same snapshot, compares it with the PRE of the same change ticket and emails the verdict. |
 | 3. HEALTH | At any time: a health report for every instance with an OK, WARNING or CRITICAL verdict. Nothing is stored. |
 
 One run covers every instance on the VM, and produces **one report and one email per VM**.
@@ -84,6 +84,7 @@ The report, the PRE and POST snapshots and the run log stay on the VM as evidenc
 ## Controls and safety
 
 - **Read-only checks.** The checks only read from SQL Server. The one exception is Database Mail: if it is switched off or not set up on an instance, the tool can switch it on and run the team's standard Database Mail setup script so the report can be emailed. This can be turned off.
+- **Safe AG failback.** POST moves AGs back only with a planned failover without data loss, never a forced one. It does this only after the target server is fully synchronized, only as the DBA's own account, and only to the servers recorded before this change. Anything it can't do safely is skipped and reported, and the feature can be turned off or run as a dry run.
 - **Runs as the DBA's own account.** The DBA logs on to the VM with the shared admin account as usual, then enters their own Windows account. The checks run as that account, so SQL Server's own permissions and audit apply. Each instance in the report shows which account checked it. If the DBA's account cannot reach an instance, that instance is checked with the logged-on admin account instead, and the report says so.
 - **Nothing installed, no central connectivity.** It is a script and a SQL file in a folder on the VM. It connects only to the SQL instances on that VM and any it is configured to include. No agent, service or central server is involved.
 - **Data stays on the VM.** Snapshots, reports and logs are kept in the tool's folder on the VM and cleaned up automatically. The only thing that leaves the VM is the email to the DBA team.

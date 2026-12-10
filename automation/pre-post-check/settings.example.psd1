@@ -38,4 +38,10 @@
     LogsFolder             = 'Logs'
     CleanupHours           = 48                 # every run deletes Reports / Logs / finished Snapshots older than this (0 = off)
     KeepPreWithoutPostDays = 7                  # a PRE still waiting for its POST is kept this long
+
+    # --- AG failback in POST -----------------------------------------------------------
+    FailbackAGs            = $true              # before the POST snapshot, fail each AG back to the primary in this ticket's PRE
+    FailbackDryRun         = $false             # $true = only show which AGs would be failed back, change nothing
+    FailbackSyncWaitMin    = 10                 # wait up to this long for the PRE primary to be SYNCHRONIZED
+    FailbackResyncWaitMin  = 10                 # after the failover, wait up to this long for the AG to resynchronize
 }
