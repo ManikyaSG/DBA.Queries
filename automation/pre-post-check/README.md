@@ -102,7 +102,7 @@ The account that fails over needs `ALTER AVAILABILITY GROUP` (or sysadmin) on ev
 | Services | status, startup type, service account, IFI | last start time |
 | sp_configure / trace flags | every value, global flags added or removed | |
 | Databases | state, user access, recovery model, compat level, owner, read-only, page verify, RCSI, snapshot isolation, TDE, broker, trustworthy, Query Store, AG name/role/sync state | size changes within tolerance |
-| Always On | each replica's role, **primary replica**, commit/failover mode, connected, health, readable, endpoint, backup priority, listeners; **listener IPs**: static or **DHCP**, subnet mask, network subnet, IP state, port (DNN listeners don't appear here); each DB's role, sync state, health and suspended flag on every replica | |
+| Always On | each replica's role, **primary replica**, commit/failover mode, connected, health, readable, endpoint, backup priority, listeners; **listener IPs**: static or **DHCP**, subnet mask, network subnet, IP state, port (DNN listeners don't appear here); each DB's role, sync state, health and suspended flag on every replica. The report shows the AGs like the SSMS AG dashboard: one line per AG with its primary and secondary replicas and which one this instance is, then each AG's replicas with the primary first (highlighted), role, commit and failover mode, synchronization and connected state. | |
 | Cluster | quorum type/state, member type/state, votes | |
 | Disks / files | disk size, file paths, type, state, growth, max size | free space and size changes within tolerance |
 | Jobs / security / objects | job enabled/owner/category; logins (type, disabled, default DB); server role members; linked servers; endpoints; certificates; XE sessions | |

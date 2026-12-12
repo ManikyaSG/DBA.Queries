@@ -1,10 +1,10 @@
 # PRE / POST Change Check – SOP and Technical Guide
 
-Last updated: Dec 10, 2026 · Version 1.2.1
+Last updated: Dec 10, 2026 · Version 1.2.2
 
 ## 1. Purpose and scope
 
-This is the standard procedure for checking SQL Server before and after a change with the PRE / POST Change Check (v1.2.1). It is also the handover (KT) document for DBAs who support or change the tool. The code lives in [DBA.Queries / automation/pre-post-check](https://github.com/ManikyaSG/DBA.Queries/tree/main/automation/pre-post-check); the [README](../README.md) has the full list of what is compared.
+This is the standard procedure for checking SQL Server before and after a change with the PRE / POST Change Check (v1.2.2). It is also the handover (KT) document for DBAs who support or change the tool. The code lives in [DBA.Queries / automation/pre-post-check](https://github.com/ManikyaSG/DBA.Queries/tree/main/automation/pre-post-check); the [README](../README.md) has the full list of what is compared.
 
 **In scope:** SQL Server 2016–2025 on Windows VMs (including Always On AGs and FCIs), plus SSIS, SSRS and SSAS where they are installed.
 

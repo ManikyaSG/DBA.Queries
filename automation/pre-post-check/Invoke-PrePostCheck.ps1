@@ -59,7 +59,7 @@ param(
     [string]   $BaselineFallback = 'Ask'   # POST without a PRE for the ticket: use the instance's latest PRE? (asked before the run)
 )
 
-$ToolVersion = '1.2.1'               # shown in the report / email footer; keep the same as --@version in HC_Snapshot.sql
+$ToolVersion = '1.2.2'               # shown in the report / email footer; keep the same as --@version in HC_Snapshot.sql
 
 # =============================================================================
 #  DEFAULT SETTINGS
@@ -174,7 +174,7 @@ $Spec = [ordered]@{
 # Order + titles for the full report in the email
 $ReportSections = [ordered]@{
     issues = 'Needs attention'; instance = 'Instance'; services = 'SQL Server services'; vitals = 'Vitals'; databases = 'Databases & backups'
-    ag_replicas = 'Always On - replicas (nodes)'; ag_listeners = 'Always On - listeners (IP / DHCP)'; ag_databases = 'Always On - databases per replica'; cluster = 'Cluster & quorum'; disks = 'Disk space'
+    ag_replicas = 'Always On - availability groups (primary / secondary)'; ag_listeners = 'Always On - listeners (IP / DHCP)'; ag_databases = 'Always On - databases per replica'; cluster = 'Cluster & quorum'; disks = 'Disk space'
     files = 'Data & log files'; job_failures = 'Failed job steps (24 h)'; errorlog = 'Severe error log entries (24 h)'
     traceflags = 'Global trace flags'; config = 'sp_configure'
     linked_servers = 'Linked servers'; endpoints = 'Endpoints'; certificates = 'Certificates'; xe_sessions = 'XE sessions'
@@ -997,6 +997,85 @@ function ConvertTo-HtmlTable($Rows, [string[]]$Columns, [string]$RowStyle = '', 
     return $sb.ToString()
 }
 
+function Format-AgText([string]$Value) {
+    # SYNCHRONOUS_COMMIT -> Synchronous commit (as the SSMS AG dashboard shows it)
+    if (-not $Value) { return '' }
+    $t = ($Value -replace '_', ' ').ToLowerInvariant()
+    return $t.Substring(0, 1).ToUpperInvariant() + $t.Substring(1)
+}
+
+function ConvertTo-AgDashboardHtml($Snap) {
+    # Always On view like the SSMS AG dashboard: one overview line per AG, then its replicas with the primary first.
+    # The role comes from the AG's current primary, so it is filled in even when this instance is a secondary
+    # (a secondary only sees its own replica's role in the DMVs). Report only - the snapshot data is unchanged.
+    $reps = @(Get-Rows $Snap 'ag_replicas')
+    $dbs  = @(Get-Rows $Snap 'ag_databases')
+    $here = Get-Val (@(Get-Rows $Snap 'instance') | Where-Object { (Get-Val $_ 'property_code') -eq 'server_name' } | Select-Object -First 1) 'value'
+    $sb = New-Object System.Text.StringBuilder
+    $ags = @($reps | ForEach-Object { Get-Val $_ 'ag_name' } | Sort-Object -Unique)
+
+    # overview: one row per AG
+    $over = foreach ($ag in $ags) {
+        $r = @($reps | Where-Object { (Get-Val $_ 'ag_name') -eq $ag })
+        $prim = Get-Val ($r | Where-Object { Get-Val $_ 'primary_replica' } | Select-Object -First 1) 'primary_replica'
+        $secs = @($r | Where-Object { (Get-Val $_ 'replica_node') -ne $prim } | ForEach-Object { Get-Val $_ 'replica_node' })
+        $bad  = @($r | Where-Object { (Get-Val $_ 'status') -eq 'CRITICAL' }).Count
+        $warn = @($r | Where-Object { (Get-Val $_ 'status') -eq 'WARNING' }).Count
+        $badDb = @($dbs | Where-Object { (Get-Val $_ 'ag_name') -eq $ag -and (Get-Val $_ 'status') -eq 'CRITICAL' }).Count
+        [pscustomobject][ordered]@{
+            'Availability group' = $ag
+            'Primary replica'    = $(if ($prim) { $prim + $(if ($here -and $prim -eq $here) { '  (this instance)' }) } else { 'unknown' })
+            'Secondary replicas' = ($secs | ForEach-Object { $_ + $(if ($here -and $_ -eq $here) { '  (this instance)' }) }) -join ', '
+            'This instance is'   = $(if (-not $here) { '' } elseif ($prim -eq $here) { 'PRIMARY' } elseif ($secs -contains $here) { 'SECONDARY' } else { '' })
+            'Listener'           = Get-Val ($r | Select-Object -First 1) 'listeners'
+            'Health'             = $(if ($bad + $badDb -gt 0) { 'Not healthy' } elseif ($warn -gt 0) { 'Partly visible from this replica' } else { 'Healthy' })
+            status               = $(if ($bad + $badDb -gt 0) { 'CRITICAL' } elseif ($warn -gt 0) { 'WARNING' } else { '' })
+        }
+    }
+    [void]$sb.Append((ConvertTo-HtmlTable @($over) @('Availability group', 'Primary replica', 'Secondary replicas', 'This instance is', 'Listener', 'Health') '' 'status'))
+
+    # replicas per AG, primary first
+    foreach ($ag in $ags) {
+        $r = @($reps | Where-Object { (Get-Val $_ 'ag_name') -eq $ag })
+        $prim = Get-Val ($r | Where-Object { Get-Val $_ 'primary_replica' } | Select-Object -First 1) 'primary_replica'
+        [void]$sb.Append("<div style='margin:12px 0 4px 0;font-weight:600;color:#1f4e79'>$(Enc $ag) &nbsp;-&nbsp; primary: $(Enc $(if ($prim) { $prim } else { 'unknown' }))</div>")
+        $rows = foreach ($x in @($r | Sort-Object @{ Expression = { (Get-Val $_ 'replica_node') -ne $prim } }, @{ Expression = { Get-Val $_ 'replica_node' } })) {
+            $node = Get-Val $x 'replica_node'
+            $role = if (-not $prim) { Format-AgText (Get-Val $x 'role') } elseif ($node -eq $prim) { 'PRIMARY' } else { 'SECONDARY' }
+            # synchronization state of this replica's databases (only what this instance can see)
+            $st = @($dbs | Where-Object { (Get-Val $_ 'ag_name') -eq $ag -and (Get-Val $_ 'replica_node') -eq $node } | ForEach-Object { Get-Val $_ 'sync_state' })
+            $groups = @($st | Group-Object | Sort-Object Name)
+            $sync = if ($st.Count -eq 0) { 'not visible from this replica' }
+                    elseif ($st.Count -eq 1) { "$(Format-AgText $groups[0].Name) (1 DB)" }
+                    elseif ($groups.Count -eq 1) { "$(Format-AgText $groups[0].Name) (all $($st.Count) DBs)" }
+                    else { ($groups | ForEach-Object { "$(Format-AgText $_.Name) ($($_.Count) DB$(if ($_.Count -ne 1) { 's' }))" }) -join ', ' }
+            $conn = Get-Val $x 'connected_state'
+            [pscustomobject][ordered]@{
+                'Server instance'       = $node + $(if ($here -and $node -eq $here) { '  (this instance)' })
+                'Role'                  = $role
+                'Availability mode'     = Format-AgText (Get-Val $x 'availability_mode')
+                'Failover mode'         = Format-AgText (Get-Val $x 'failover_mode')
+                'Synchronization state' = $sync
+                'Connected state'       = $(if ($conn) { Format-AgText $conn } else { 'not visible from this replica' })
+                'Health'                = $(if (Get-Val $x 'sync_health') { Format-AgText (Get-Val $x 'sync_health') } else { 'not visible from this replica' })
+                'Readable secondary'    = Format-AgText (Get-Val $x 'readable')
+                'Backup priority'       = Get-Val $x 'backup_priority'
+                'Endpoint'              = Get-Val $x 'endpoint_url'
+                status                  = $(if ((Get-Val $x 'status') -eq 'CRITICAL') { 'CRITICAL' } else { '' })
+                isPrimary               = ($role -eq 'PRIMARY')
+            }
+        }
+        # same table style, primary row highlighted blue (unless it has a problem)
+        $html = [string](ConvertTo-HtmlTable @($rows) @('Server instance', 'Role', 'Availability mode', 'Failover mode', 'Synchronization state', 'Connected state', 'Health', 'Readable secondary', 'Backup priority', 'Endpoint') '' 'status')
+        # the primary is the first data row (header rows use <th>)
+        $first = @($rows)[0]
+        if ($first -and $first.isPrimary -and -not $first.status) { $html = ([regex]'<tr><td>').Replace($html, '<tr style="background-color:#dbe9f7;font-weight:600"><td>', 1) }
+        [void]$sb.Append($html)
+    }
+    [void]$sb.Append("<div style='color:#666;font-size:11px;margin-top:4px'>Role is shown from each AG's current primary. A secondary only sees its own replica's details, so some values say <i>not visible from this replica</i>; the report from the primary has them all.</div>")
+    return $sb.ToString()
+}
+
 function Get-FullReportHtml($Snap, [string[]]$Exclude = @()) {
     $sb = New-Object System.Text.StringBuilder
     foreach ($sec in $ReportSections.Keys) {
@@ -1006,6 +1085,11 @@ function Get-FullReportHtml($Snap, [string[]]$Exclude = @()) {
         if ($Snap['columns'] -and $Snap['columns'].ContainsKey($sec)) { $cols = @($Snap['columns'][$sec]) }
         if ($sec -ne 'issues' -and $rows.Count -eq 0) { continue }       # skip empty sections (e.g. no AG)
         [void]$sb.Append('<h3>' + (Enc $ReportSections[$sec]) + '</h3>')
+        if ($sec -eq 'ag_replicas') {
+            # SSMS-style AG view; if it can't be built, fall back to the plain table
+            try { [void]$sb.Append((ConvertTo-AgDashboardHtml $Snap)); continue }
+            catch { Write-Step "WARNING: AG view not built ($($_.Exception.Message)) - plain table used." 'Yellow' }
+        }
         if (-not $cols) { [void]$sb.Append('<div style="color:#2e7d32">None</div>'); continue }
         $statusCol = if ($cols -contains 'status') { 'status' } elseif ($cols -contains 'severity') { 'severity' } else { '' }
         [void]$sb.Append((ConvertTo-HtmlTable $rows $cols '' $statusCol))
