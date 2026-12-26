@@ -1,10 +1,10 @@
 # PRE / POST Change Check – SOP and Technical Guide
 
-Last updated: Dec 10, 2026 · Version 1.2.2
+Last updated: Dec 10, 2026 · Version 1.3.0
 
 ## 1. Purpose and scope
 
-This is the standard procedure for checking SQL Server before and after a change with the PRE / POST Change Check (v1.2.2). It is also the handover (KT) document for DBAs who support or change the tool. The code lives in [DBA.Queries / automation/pre-post-check](https://github.com/ManikyaSG/DBA.Queries/tree/main/automation/pre-post-check); the [README](../README.md) has the full list of what is compared.
+This is the standard procedure for checking SQL Server before and after a change with the PRE / POST Change Check (v1.3.0). It is also the handover (KT) document for DBAs who support or change the tool. The code lives in [DBA.Queries / automation/pre-post-check](https://github.com/ManikyaSG/DBA.Queries/tree/main/automation/pre-post-check); the [README](../README.md) has the full list of what is compared.
 
 **In scope:** SQL Server 2016–2025 on Windows VMs (including Always On AGs and FCIs), plus SSIS, SSRS and SSAS where they are installed.
 
@@ -67,11 +67,15 @@ You don't need to fail the AGs back yourself: POST does it (step 9a). Otherwise 
 8. If some instances have no PRE for that ticket, the script lists them with their latest PRE (ticket, time, who took it) and asks once whether to use those as the baseline (section 7).
 9. Enter your account, as in step 3.
 
+   Right after you enter your account, POST starts this VM's SQL-related services that were running at PRE and are stopped now (*=== Starting services ... ===*), as the RDP account. Disabled services and FCIs are skipped.
+
    9a. **AG failback:** if this ticket's PRE recorded AGs, POST first fails each AG back to its PRE primary (*=== AG failback ... ===* in the progress), then takes the snapshot.
    - The failover is planned, with no data loss, and runs on the PRE primary.
    - Accounts: if the generic admin account (`SharedAdminAccounts`) took the PRE, it fails those AGs back first, before the hidden window starts (*=== AG failback ... as DOMAIN\admin.partner.db ===*). Your own account then fails back every other AG, whoever took the PRE. The report shows *Run as* and *PRE taken by* for each AG.
    - The PRE primary must be synchronous-commit. The script waits up to 10 min for it to be SYNCHRONIZED, and afterwards up to 10 min for the AG to resynchronize.
    - AGs already on their PRE primary are left alone, so you can run POST on every VM of the cluster, one after the other.
+
+   - Then every replica's commit mode and failover mode is set back to the PRE values, on the PRE primary, once the AG is back on it.
 
    9b. Watch the progress; each instance shows `SUCCESS`, `DIFFERENCES FOUND` or `NO BASELINE`.
 10. Read the summary and the email, then act on the result (section 8).
@@ -216,9 +220,13 @@ Only the settings you put in `settings.psd1` change; the rest use these defaults
 | `CleanupHours` | `48` | Delete reports, logs and finished snapshots older than this (`0` = off). |
 | `KeepPreWithoutPostDays` | `7` | Keep a PRE that has no POST yet this long. |
 | `FailbackAGs` | `$true` | POST: fail each AG back to the primary in this ticket's PRE before the snapshot. |
-| `FailbackDryRun` | `$false` | Only show which AGs would be failed back; change nothing. |
+| `FailbackDryRun` | `$false` | Only show which AGs would be failed back and which replica modes would change; change nothing. |
 | `FailbackSyncWaitMin` | `10` | Wait for the PRE primary to be SYNCHRONIZED before failing over. |
 | `FailbackResyncWaitMin` | `10` | After the failover, wait for the AG to resynchronize. |
+| `RestoreAgModes` | `$true` | POST: set each replica's commit / failover mode back to PRE after the failback. |
+| `StartServices` | `$true` | POST: start this VM's SQL-related services that were running at PRE and are stopped. |
+| `StartServicesDryRun` | `$false` | Only show which services would be started. |
+| `StartServicesWaitSec` | `120` | Wait for each service to reach Running. |
 | `SharedAdminAccounts` | `admin.partner.db`, `partner.admin.db` | Generic (shared RDP) accounts. They fail back only AGs whose PRE they captured; individual accounts fail back all. |
 
 ## 13. Troubleshooting and escalation
@@ -232,6 +240,11 @@ Only the settings you put in `settings.psd1` change; the rest use these defaults
 | AG failback `SKIPPED - cannot connect to <replica>` | Your account can't reach that replica's SQL instance from this VM (firewall, name, or login). Fail the AG back by hand and run POST again. |
 | AG failback `SKIPPED - … ASYNCHRONOUS_COMMIT` | The PRE primary is in asynchronous-commit mode, so a no-data-loss failover isn't possible. Switch it to synchronous commit, or fail back by hand. |
 | AG failback `SKIPPED - … not SYNCHRONIZED after 10 min` | The PRE primary is still catching up. Check send / redo queues, then run POST again (it only fails back what isn't back yet). |
+| Replica mode `SKIPPED - the AG is on <replica>, not its PRE primary` | The failback didn't happen, so the modes were left alone on purpose. Fail back (or fix why it was skipped) and run POST again. |
+| Replica mode `FAILED - ... failed: <error>` | SQL Server refused the change, for example too many automatic-failover or synchronous replicas for the version. Fix by hand; the error is in *Detail*. |
+| Service `FAILED - Access is denied (needs local admin on the VM)` | The RDP account isn't local admin. Start the service by hand. |
+| Service `FAILED - still StartPending / Stopped after 120 s` | The service didn't come up. Check the Windows event log and the SQL error log. |
+| Service `SKIPPED - failover cluster instance` | Bring the SQL role online in Failover Cluster Manager. |
 | AG failback `FAILED` | The `ALTER AVAILABILITY GROUP … FAILOVER` error is in *Detail*. Check the cluster and AG state before retrying. |
 | AG failback `SKIPPED - … only fails back AGs whose PRE it captured` | The generic admin account ran without your account (no credentials keyed in), and someone else took the PRE for this AG. Run POST again and enter your own account, or fail back by hand. |
 | `Could not start the new window as … (Windows error 1326)` | Wrong password, or no domain in the user name. Enter `DOMAIN\user`. |
@@ -309,5 +322,5 @@ Only the settings you put in `settings.psd1` change; the rest use these defaults
 - SSIS / SSRS / SSAS Windows services are read only on the VM the tool runs on, not for `ExtraInstances`.
 - A remote SSRS catalog database is not seen.
 - Without a PRE, POST can only report the current state.
-- It reports and never fixes. The only places it changes SQL Server are the Database Mail setup and the POST AG failback; both can be turned off.
+- It reports and never fixes, apart from four POST / setup steps that can each be turned off: Database Mail setup, AG failback, replica modes back to PRE, and starting services that were running at PRE.
 - The fail-safes (README, *Fail-safes*) make problems visible and keep the run going. They cannot fix a server that is down, a missing login, or no Database Mail on the VM.

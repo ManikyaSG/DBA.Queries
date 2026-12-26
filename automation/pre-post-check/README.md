@@ -94,6 +94,25 @@ When the PRE of the same ticket recorded Always On AGs, **POST first fails every
 
 The account that fails over needs `ALTER AVAILABILITY GROUP` (or sysadmin) on every replica, and must be able to connect from this VM to the other replicas' SQL instances.
 
+### Replica modes back to PRE
+
+Right after the failback, POST sets every replica's **commit mode** (synchronous / asynchronous) and **failover mode** (automatic / manual) back to what this ticket's PRE recorded. A typical case: a DR replica switched to synchronous commit so it could take over during the change goes back to asynchronous.
+
+- It runs on the PRE primary, and only once the AG is back on it. If the AG is still on another replica (failback skipped or failed), the modes are left alone and the report says so. Setting a replica that is still primary to asynchronous would make every secondary asynchronous and block the failback. Run POST again after failing back.
+- The changes are made in a valid order: automatic to manual failover first, then the commit mode, then manual to automatic failover.
+- Same account rules as the failback. `FailbackDryRun = $true` shows what would change. `RestoreAgModes = $false` turns it off.
+- The report gets an *AG replica modes set back to PRE* table: replica, PRE setting, setting before, result (*RESTORED*, *SKIPPED*, *FAILED* or *DRY RUN*).
+
+## Starting services in POST
+
+Before anything else, POST starts the SQL-related Windows services **of this VM** that this ticket's PRE saw **running** and that are stopped now: SQL Server, SQL Server Agent, Full-Text, SSIS, SSRS / Power BI Report Server, SSAS and SQL Browser. SQL Server engines start first and SQL Agent last.
+
+- A service that was already stopped at PRE stays stopped.
+- Skipped with the reason: startup type *Disabled*, failover cluster instances (the cluster manages them), services not found on the VM.
+- It runs in the visible window as the RDP account, because starting services needs local admin on the VM. Services on other VMs (`ExtraInstances`) are not touched.
+- Each service gets up to `StartServicesWaitSec` (120 s) to reach *Running*.
+- The report gets a *Services started* table. `StartServicesDryRun = $true` shows what would be started. `StartServices = $false` turns it off.
+
 ## What is compared
 
 | Area | Compared | Treated as expected (listed, not a failure) |

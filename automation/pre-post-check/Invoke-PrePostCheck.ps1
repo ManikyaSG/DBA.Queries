@@ -59,7 +59,7 @@ param(
     [string]   $BaselineFallback = 'Ask'   # POST without a PRE for the ticket: use the instance's latest PRE? (asked before the run)
 )
 
-$ToolVersion = '1.2.2'               # shown in the report / email footer; keep the same as --@version in HC_Snapshot.sql
+$ToolVersion = '1.3.0'               # shown in the report / email footer; keep the same as --@version in HC_Snapshot.sql
 
 # =============================================================================
 #  DEFAULT SETTINGS
@@ -97,6 +97,10 @@ $Config = @{
     FailbackSyncWaitMin   = 10       # wait up to this long for the PRE primary to be SYNCHRONIZED before failing over
     FailbackResyncWaitMin = 10       # after the failover, wait up to this long for the AG to resynchronize
     SharedAdminAccounts   = @('admin.partner.db', 'partner.admin.db')   # generic (shared RDP) accounts: they fail back only AGs whose PRE they captured
+    RestoreAgModes        = $true    # POST: set each replica's commit mode and failover mode back to the PRE values (FailbackDryRun applies too)
+    StartServices         = $true    # POST: start SQL / Agent / SSIS / SSRS / SSAS services of this VM that were running at PRE and are stopped
+    StartServicesDryRun   = $false   # only show which services would be started
+    StartServicesWaitSec  = 120      # wait up to this long for each service to reach Running
 }
 
 $ErrorActionPreference = 'Stop'
@@ -339,7 +343,9 @@ function Get-PreAgPrimaries($Targets) {
             $ag = Get-Val $r 'ag_name'; $prim = Get-Val $r 'primary_replica'
             if ($ag -and $prim -and -not $map.Contains($ag)) {
                 $by = (([string]$snap['meta']['taken_by']) -split ' \(')[0].Trim()     # 'DOMAIN\user (fallback: ...)' -> 'DOMAIN\user'
-                $map[$ag] = [pscustomobject]@{ AG = $ag; PrePrimary = $prim; PreFrom = $t.Instance; TakenBy = $by }
+                $reps = @(Get-Rows $snap 'ag_replicas' | Where-Object { (Get-Val $_ 'ag_name') -eq $ag } | ForEach-Object {
+                    [pscustomobject]@{ Node = Get-Val $_ 'replica_node'; Mode = Get-Val $_ 'availability_mode'; Failover = Get-Val $_ 'failover_mode' } })
+                $map[$ag] = [pscustomobject]@{ AG = $ag; PrePrimary = $prim; PreFrom = $t.Instance; TakenBy = $by; Replicas = $reps }
             }
         }
     }
@@ -467,7 +473,7 @@ function Invoke-AgFailback($Targets, [string[]]$OnlyAGs = $null, [switch]$Impers
     $pre = Get-PreAgPrimaries $Targets
     $list = @($pre.Values | Where-Object { $null -eq $OnlyAGs -or $OnlyAGs -contains $_.AG })
     if ($list.Count -eq 0) { return @() }
-    Write-Step ("`n=== AG failback to the primaries recorded in PRE ({0} AG(s), as {1}{2}){3} ===" -f $list.Count, $runAs, $(if ($shared) { ' - generic admin: only AGs whose PRE it captured' }), $(if ($Config.FailbackDryRun) { ' - DRY RUN, nothing is changed' })) 'Green'
+    Write-Step ("`n=== AG failback / replica modes as recorded in PRE ({0} AG(s), as {1}{2}){3} ===" -f $list.Count, $runAs, $(if ($shared) { ' - generic admin: only AGs whose PRE it captured' }), $(if ($Config.FailbackDryRun) { ' - DRY RUN, nothing is changed' })) 'Green'
     $out = @()
     foreach ($ag in $list) {
         if ($shared -and $ag.TakenBy -ne $runAs) {
@@ -476,7 +482,11 @@ function Invoke-AgFailback($Targets, [string[]]$OnlyAGs = $null, [switch]$Impers
             $out += [pscustomobject]@{ AG = $ag.AG; 'PRE primary' = $ag.PrePrimary; 'PRE taken by' = $ag.TakenBy; 'Run as' = $runAs; 'Primary before' = ''; Result = 'SKIPPED'; Detail = $why; status = 'WARNING' }
             continue
         }
-        $out += Invoke-OneAgFailback $ag $runAs -Impersonate:$Impersonate
+        if ($Config.FailbackAGs) { $out += Invoke-OneAgFailback $ag $runAs -Impersonate:$Impersonate }
+        if ($Config.RestoreAgModes) {
+            try { $out += @(Invoke-AgModeRestore $ag $runAs -Impersonate:$Impersonate) }
+            catch { $out += [pscustomobject][ordered]@{ Action = 'Mode'; AG = $ag.AG; Replica = '(all)'; 'PRE setting' = ''; Before = ''; Result = 'FAILED'; 'Run as' = $runAs; 'PRE taken by' = $ag.TakenBy; Detail = $_.Exception.Message; status = 'CRITICAL' } }
+        }
     }
     return $out
 }
@@ -488,18 +498,205 @@ function Test-FailbackRetryable($Row) {
     return ($Row.Result -eq 'FAILED' -or ($Row.Result -eq 'SKIPPED' -and ([string]$Row.Detail -like 'cannot connect*' -or [string]$Row.Detail -like 'AG not found*' -or [string]$Row.Detail -like '*only fails back AGs whose PRE it captured*')))
 }
 
+function Get-FailbackKey($Row) {
+    if ([string]$Row.Action -eq 'Mode') { return "$($Row.AG)|mode|$($Row.Replica)" }
+    return [string]$Row.AG
+}
+
 function Merge-FailbackResults($Prior, $New) {
-    # one row per AG; a newer attempt replaces an older one
-    $m = [ordered]@{}
-    foreach ($r in @($Prior) + @($New)) { if ($r -and $r.AG -ne '(all)') { $m[[string]$r.AG] = $r } }
+    # one row per AG (failback) and per AG + replica (mode restore); a newer attempt replaces an older one.
+    # A retryable mode row of an AG that was handled again is dropped: the new attempt found nothing left to change.
+    $m = [ordered]@{}; $again = @{}
+    foreach ($r in @($New)) { if ($r) { $again[[string]$r.AG] = $true } }
+    foreach ($r in @($Prior)) {
+        if (-not $r -or $r.AG -eq '(all)') { continue }
+        if ([string]$r.Action -eq 'Mode' -and $again.ContainsKey([string]$r.AG) -and (Test-FailbackRetryable $r)) { continue }
+        $m[(Get-FailbackKey $r)] = $r
+    }
+    foreach ($r in @($New)) { if ($r -and $r.AG -ne '(all)') { $m[(Get-FailbackKey $r)] = $r } }
     foreach ($r in @($New)) { if ($r -and $r.AG -eq '(all)') { $m['(all)'] = $r } }
     return @($m.Values)
 }
 
 function Get-FailbackTodo($Targets, $Prior) {
-    # AGs of this ticket's PRE that were not tried yet, or that another account might still fail back
-    $prev = @{}; foreach ($r in @($Prior)) { if ($r -and $r.AG -ne '(all)') { $prev[[string]$r.AG] = $r } }
-    return @((Get-PreAgPrimaries $Targets).Values | Where-Object { -not $prev.ContainsKey($_.AG) -or (Test-FailbackRetryable $prev[$_.AG]) } | ForEach-Object { $_.AG })
+    # AGs of this ticket's PRE that were not tried yet, or that another account might still handle
+    $prev = @{}; $modeRetry = @{}
+    foreach ($r in @($Prior)) {
+        if (-not $r -or $r.AG -eq '(all)') { continue }
+        if ([string]$r.Action -eq 'Mode') { if (Test-FailbackRetryable $r) { $modeRetry[[string]$r.AG] = $true } }
+        else { $prev[[string]$r.AG] = $r }
+    }
+    return @((Get-PreAgPrimaries $Targets).Values | Where-Object { -not $prev.ContainsKey($_.AG) -or (Test-FailbackRetryable $prev[$_.AG]) -or $modeRetry.ContainsKey($_.AG) } | ForEach-Object { $_.AG })
+}
+
+# ---- AG replica modes (POST) ----
+# After the failback, every replica's availability mode (synchronous / asynchronous commit) and failover mode
+# (automatic / manual) is set back to what this ticket's PRE recorded - e.g. a DR replica made synchronous for
+# the change goes back to asynchronous. Run on the current primary, in three passes so each step is valid:
+#   1. failover mode AUTOMATIC -> MANUAL   2. availability mode   3. failover mode MANUAL -> AUTOMATIC
+function Get-SqlRows($Connection, [string]$Query, [hashtable]$Params = @{}) {
+    $cmd = $Connection.CreateCommand(); $cmd.CommandText = $Query; $cmd.CommandTimeout = 60
+    foreach ($k in $Params.Keys) { [void]$cmd.Parameters.AddWithValue($k, $Params[$k]) }
+    $r = $cmd.ExecuteReader(); $rows = @()
+    try { while ($r.Read()) { $h = @{}; for ($i = 0; $i -lt $r.FieldCount; $i++) { $h[$r.GetName($i)] = if ($r.IsDBNull($i)) { '' } else { [string]$r.GetValue($i) } }; $rows += $h } }
+    finally { $r.Close() }
+    return $rows
+}
+
+function Open-AgConnection([string]$Target, [switch]$Impersonate) {
+    $c = New-SqlConnection $Target; $ctx = $null
+    try { if ($Impersonate) { $ctx = $script:ImpIdentity.Impersonate() }; $c.Open() }
+    catch { $c.Dispose(); throw }
+    finally { if ($ctx) { $ctx.Undo() } }
+    return $c
+}
+
+function Invoke-AgModeRestore($Ag, [string]$RunAs, [switch]$Impersonate) {
+    $out = @()
+    $mk = {
+        param($Replica, $PreSet, $Before, $Result, $Detail, $Status)
+        $color = switch ($Status) { 'CRITICAL' { 'Red' } 'WARNING' { 'Yellow' } default { 'Green' } }
+        Write-Step ("  {0} / {1}: {2}{3}" -f $Ag.AG, $Replica, $Result, $(if ($Detail) { " - $Detail" })) $color
+        [pscustomobject][ordered]@{ Action = 'Mode'; AG = $Ag.AG; Replica = $Replica; 'PRE setting' = $PreSet; Before = $Before; Result = $Result
+                                    'Run as' = $RunAs; 'PRE taken by' = $Ag.TakenBy; Detail = $Detail; status = $Status }
+    }
+    $okMode = @('SYNCHRONOUS_COMMIT', 'ASYNCHRONOUS_COMMIT'); $okFo = @('AUTOMATIC', 'MANUAL')
+    $pre = @($Ag.Replicas | Where-Object { $_.Node -and $okMode -contains $_.Mode -and $okFo -contains $_.Failover })
+    if ($pre.Count -eq 0) { return @() }
+
+    # Only on the PRE primary, once the AG is back on it: a secondary is synchronous only when the primary is
+    # synchronous too, so setting a DR replica that is still primary to asynchronous would block the failback.
+    $conn = $null
+    try {
+        try { $conn = Open-AgConnection $Ag.PrePrimary -Impersonate:$Impersonate }
+        catch { return ,(& $mk '(all)' '' '' 'SKIPPED' "cannot connect to $($Ag.PrePrimary) as $($RunAs): $($_.Exception.Message)" 'WARNING') }
+        $st = Get-AgFailbackState $conn $Ag.AG
+        if (-not $st) { return ,(& $mk '(all)' '' '' 'SKIPPED' "AG not found on $($Ag.PrePrimary)" 'WARNING') }
+        if ($st.local_role -ne 'PRIMARY') {
+            return ,(& $mk '(all)' '' '' 'SKIPPED' "the AG is on $(if ($st.primary_replica) { $st.primary_replica } else { 'another replica' }), not its PRE primary $($Ag.PrePrimary) - replica modes are set back once it is failed back; run POST again then" 'WARNING')
+        }
+        if ([int]$st.is_distributed -eq 1 -or [string]$st.cluster_type -eq 'EXTERNAL') { return @() }
+
+        $q = "SELECT ar.replica_server_name AS node, ar.availability_mode_desc AS mode, ar.failover_mode_desc AS failover FROM sys.availability_replicas AS ar JOIN sys.availability_groups AS ag ON ag.group_id = ar.group_id WHERE ag.name = @ag;"
+        $now = @{}; foreach ($r in @(Get-SqlRows $conn $q @{ '@ag' = $Ag.AG })) { $now[[string]$r.node] = $r }
+        $plan = @()
+        foreach ($r in $pre) {
+            if (-not $now.ContainsKey($r.Node)) { $out += & $mk $r.Node "$($r.Mode) / $($r.Failover)" '' 'SKIPPED' 'replica is no longer in the AG' 'WARNING'; continue }
+            $c = $now[$r.Node]
+            if ($c.mode -eq $r.Mode -and $c.failover -eq $r.Failover) { continue }
+            if ($okMode -notcontains $c.mode -or $okFo -notcontains $c.failover) { $out += & $mk $r.Node "$($r.Mode) / $($r.Failover)" "$($c.mode) / $($c.failover)" 'SKIPPED' 'current setting is not handled here - set it by hand' 'WARNING'; continue }
+            $ops = @()
+            if ($r.Failover -eq 'MANUAL' -and $c.failover -eq 'AUTOMATIC') { $ops += [pscustomobject]@{ Pass = 1; Set = 'FAILOVER_MODE = MANUAL' } }
+            if ($r.Mode -ne $c.mode) { $ops += [pscustomobject]@{ Pass = 2; Set = "AVAILABILITY_MODE = $($r.Mode)" } }
+            if ($r.Failover -eq 'AUTOMATIC' -and $c.failover -eq 'MANUAL') { $ops += [pscustomobject]@{ Pass = 3; Set = 'FAILOVER_MODE = AUTOMATIC' } }
+            $plan += [pscustomobject]@{ Node = $r.Node; Pre = "$($r.Mode) / $($r.Failover)"; Before = "$($c.mode) / $($c.failover)"; Ops = $ops; Err = '' }
+        }
+        if ($plan.Count -eq 0) { return $out }
+        if ($Config.FailbackDryRun) {
+            foreach ($p in $plan) { $out += & $mk $p.Node $p.Pre $p.Before 'DRY RUN' ("would set " + (($p.Ops | ForEach-Object { $_.Set }) -join ', then ')) 'INFO' }
+            return $out
+        }
+        $agQ = '[' + ($Ag.AG -replace '\]', ']]') + ']'
+        foreach ($pass in 1, 2, 3) {
+            foreach ($p in @($plan | Where-Object { -not $_.Err })) {
+                foreach ($op in @($p.Ops | Where-Object { $_.Pass -eq $pass })) {
+                    try {
+                        $cmd = $conn.CreateCommand(); $cmd.CommandTimeout = 120
+                        $cmd.CommandText = "ALTER AVAILABILITY GROUP $agQ MODIFY REPLICA ON N'" + ($p.Node -replace "'", "''") + "' WITH ($($op.Set));"
+                        [void]$cmd.ExecuteNonQuery()
+                    }
+                    catch { $p.Err = "$($op.Set) failed: " + $(if ($_.Exception.InnerException) { $_.Exception.InnerException.Message } else { $_.Exception.Message }) }
+                }
+            }
+        }
+        $now = @{}; foreach ($r in @(Get-SqlRows $conn $q @{ '@ag' = $Ag.AG })) { $now[[string]$r.node] = $r }
+        foreach ($p in $plan) {
+            $c = $now[$p.Node]; $after = if ($c) { "$($c.mode) / $($c.failover)" } else { 'not found' }
+            if ($p.Err) { $out += & $mk $p.Node $p.Pre $p.Before 'FAILED' "$($p.Err) (now $after)" 'CRITICAL' }
+            elseif ($after -eq $p.Pre) { $out += & $mk $p.Node $p.Pre $p.Before 'RESTORED' "$($p.Before) -> $after" 'OK' }
+            else { $out += & $mk $p.Node $p.Pre $p.Before 'FAILED' "commands ran but the replica is $after" 'CRITICAL' }
+        }
+        return $out
+    }
+    finally { if ($conn) { $conn.Dispose() } }
+}
+
+# ---- Start services (POST) ----
+# Before anything else in POST, the visible window (the RDP account, local admin) starts the SQL Server /
+# Agent / Full-Text / SSIS / SSRS / SSAS / Browser services of THIS VM that the ticket's PRE saw running and
+# that are stopped now. A service stopped at PRE stays stopped. FCI services are left to the cluster.
+function Get-PreRunningServices($Targets) {
+    $map = [ordered]@{}
+    foreach ($t in @($Targets | Where-Object { $_.Service })) {
+        $p = Find-PreSnapshot $t.Instance
+        if (-not $p -or -not $p.SameTicket) { continue }
+        try { $snap = $Json.DeserializeObject([System.IO.File]::ReadAllText($p.File.FullName)) } catch { continue }
+        $fci = (Get-Val (@(Get-Rows $snap 'instance') | Where-Object { (Get-Val $_ 'property_code') -eq 'is_fci' } | Select-Object -First 1) 'value') -eq '1'
+        foreach ($r in @(Get-Rows $snap 'services')) {
+            $n = Get-Val $r 'servicename'
+            if ($n -and (Get-Val $r 'status') -eq 'Running' -and -not $map.Contains("D|$n")) { $map["D|$n"] = [pscustomobject]@{ By = 'DisplayName'; Id = $n; Label = $n; Instance = $t.Instance; Fci = $fci } }
+        }
+        foreach ($r in @(Get-Rows $snap 'bi_services')) {
+            $n = Get-Val $r 'name'
+            if ($n -and (Get-Val $r 'state') -eq 'Running' -and -not $map.Contains("N|$n")) { $map["N|$n"] = [pscustomobject]@{ By = 'Name'; Id = $n; Label = $(if (Get-Val $r 'display_name') { Get-Val $r 'display_name' } else { $n }); Instance = ''; Fci = $false } }
+        }
+    }
+    return @($map.Values)
+}
+
+function Start-OneService([string]$Name, [int]$WaitSec) {
+    # start one Windows service and wait for Running; returns the final state
+    Add-Type -AssemblyName System.ServiceProcess -ErrorAction SilentlyContinue
+    $sc = New-Object System.ServiceProcess.ServiceController($Name)
+    try {
+        if ($sc.Status -ne [System.ServiceProcess.ServiceControllerStatus]::StartPending) { $sc.Start() }
+        try { $sc.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Running, [TimeSpan]::FromSeconds($WaitSec)) } catch { }
+        $sc.Refresh(); return [string]$sc.Status
+    }
+    finally { $sc.Dispose() }
+}
+
+function Invoke-ServiceStart($Targets) {
+    $want = @(Get-PreRunningServices $Targets)
+    if ($want.Count -eq 0) { return @() }
+    $all = @(Get-CimInstance -ClassName Win32_Service -ErrorAction Stop)
+    $out = @(); $todo = @()
+    $mk = {
+        param($W, $Before, $Result, $Detail, $Status)
+        $color = switch ($Status) { 'CRITICAL' { 'Red' } 'WARNING' { 'Yellow' } default { 'Green' } }
+        Write-Step ("  {0}: {1}{2}" -f $W.Label, $Result, $(if ($Detail) { " - $Detail" })) $color
+        [pscustomobject][ordered]@{ Service = $W.Label; Instance = $W.Instance; 'At PRE' = 'Running'; Before = $Before; Result = $Result; Detail = $Detail; status = $Status }
+    }
+    foreach ($w in $want) {
+        $s = @($all | Where-Object { $(if ($w.By -eq 'Name') { $_.Name } else { $_.DisplayName }) -eq $w.Id }) | Select-Object -First 1
+        if (-not $s) { $out += & $mk $w '' 'SKIPPED' 'service not found on this VM' 'WARNING'; continue }
+        if ([string]$s.State -eq 'Running') { continue }
+        $todo += [pscustomobject]@{ W = $w; S = $s }
+    }
+    if ($todo.Count -eq 0 -and $out.Count -eq 0) { Write-Step 'Services: everything that was running at PRE is running.' 'DarkGray'; return @() }
+    Write-Step ("`n=== Starting services that were running at PRE ({0}, as {1}){2} ===" -f $todo.Count, "$($env:USERDOMAIN)\$($env:USERNAME)", $(if ($Config.StartServicesDryRun) { ' - DRY RUN, nothing is started' })) 'Green'
+    # database engines first, then everything else, SQL Agent last
+    $order = { $d = [string]$_.S.DisplayName; if ($d -like 'SQL Server (*') { 0 } elseif ($d -like 'SQL Server Agent*') { 2 } else { 1 } }
+    foreach ($x in @($todo | Sort-Object $order)) {
+        $w = $x.W; $s = $x.S; $before = "$($s.State) ($($s.StartMode))"
+        if ($w.Fci) { $out += & $mk $w $before 'SKIPPED' 'failover cluster instance - the cluster manages it; bring the role online in Failover Cluster Manager' 'WARNING'; continue }
+        if ([string]$s.StartMode -eq 'Disabled') { $out += & $mk $w $before 'SKIPPED' 'startup type is Disabled - not started' 'WARNING'; continue }
+        if ($Config.StartServicesDryRun) { $out += & $mk $w $before 'DRY RUN' "would start $($s.Name)" 'INFO'; continue }
+        Write-Step "  $($w.Label): starting..." 'Yellow'
+        try {
+            $t0 = Get-Date
+            $final = Start-OneService ([string]$s.Name) ([int]$Config.StartServicesWaitSec)
+            $secs = [int]((Get-Date) - $t0).TotalSeconds
+            if ($final -eq 'Running') { $out += & $mk $w $before 'STARTED' "running after $secs s" 'OK' }
+            else { $out += & $mk $w $before 'FAILED' "still $final after $($Config.StartServicesWaitSec) s - check the Windows event log" 'CRITICAL' }
+        }
+        catch {
+            $e = $_.Exception; while ($e.InnerException) { $e = $e.InnerException }
+            $hint = if ($e.Message -match 'denied') { ' (needs local admin on the VM)' } else { '' }
+            $out += & $mk $w $before 'FAILED' "$($e.Message)$hint" 'CRITICAL'
+        }
+    }
+    return $out
 }
 
 function Get-SqlFilePath {
@@ -611,6 +808,7 @@ $script:ImpUser     = $null
 $script:RetryErrors = $null   # set in the original window when the run-as window hands instances back
 $script:HandOffRows = $null
 $script:FailbackResults = @()
+$script:ServiceStartResults = @()
 $script:HandOffMail = $null
 $script:RunStart = Get-Date           # used to avoid sending the same report twice
 $script:DbMailNotes = [ordered]@{}   # instance -> why Database Mail auto-setup didn't give a usable profile
@@ -1213,6 +1411,12 @@ if (-not $Inner) {
             }
         }
     }
+    # POST: start the services PRE saw running - as this (RDP, local admin) account, before any SQL work
+    if ($Phase -eq 'POST' -and $Config.StartServices) {
+        try { $script:ServiceStartResults = @(Invoke-ServiceStart @(Get-TargetInstances)) }
+        catch { Write-Step "WARNING: starting services stopped: $($_.Exception.Message)" 'Yellow'
+                $script:ServiceStartResults = @([pscustomobject][ordered]@{ Service = '(all)'; Instance = ''; 'At PRE' = ''; Before = ''; Result = 'FAILED'; Detail = $_.Exception.Message; status = 'CRITICAL' }) }
+    }
     if ($cred) {
         $launched = $false
         Grant-FolderAccess @($rdpUser, $cred.UserName)
@@ -1221,18 +1425,20 @@ if (-not $Inner) {
         # POST: the generic admin (RDP) account fails back the AGs whose PRE it captured - now, before the
         # hidden window takes any snapshot. Your account (hidden window) then does every other AG.
         $failbackFile = $null
-        if ($Phase -eq 'POST' -and $Config.FailbackAGs -and (Test-SharedAdmin $rdpUser)) {
+        if ($Phase -eq 'POST' -and ($Config.FailbackAGs -or $Config.RestoreAgModes) -and (Test-SharedAdmin $rdpUser)) {
             try {
                 $own = @((Get-PreAgPrimaries @(Get-TargetInstances)).Values | Where-Object { $_.TakenBy -eq $rdpUser } | ForEach-Object { $_.AG })
                 if ($own.Count) { $script:FailbackResults = @(Invoke-AgFailback @(Get-TargetInstances) $own) }
             }
             catch { Write-Step "WARNING: AG failback as $rdpUser stopped: $($_.Exception.Message) - $($cred.UserName) will try every AG" 'Yellow' }
-            if (@($script:FailbackResults).Count) {
-                $failbackFile = Join-Path $Config.LogsFolder ("failback_{0}_{1}.json" -f (Get-Date -Format 'yyyyMMddHHmmss'), $PID)
-                $plainFb = @($script:FailbackResults | ForEach-Object { $h = @{}; foreach ($pp in $_.PSObject.Properties) { $h[$pp.Name] = [string]$pp.Value }; $h })
-                try { [System.IO.File]::WriteAllText($failbackFile, (ConvertTo-Json -InputObject $plainFb -Depth 4 -Compress), [System.Text.Encoding]::UTF8) }
-                catch { Write-Step "WARNING: could not write $($failbackFile): $($_.Exception.Message)" 'Yellow'; $failbackFile = $null }
-            }
+        }
+        if (@($script:FailbackResults).Count -or @($script:ServiceStartResults).Count) {
+            # results of this window (failback as the RDP account, services started) for the hidden window's report
+            $failbackFile = Join-Path $Config.LogsFolder ("failback_{0}_{1}.json" -f (Get-Date -Format 'yyyyMMddHHmmss'), $PID)
+            $toPlain = { param($o) $h = @{}; foreach ($pp in $o.PSObject.Properties) { $h[$pp.Name] = [string]$pp.Value }; $h }
+            $prep = @{ failback = @($script:FailbackResults | ForEach-Object { & $toPlain $_ }); services = @($script:ServiceStartResults | ForEach-Object { & $toPlain $_ }) }
+            try { [System.IO.File]::WriteAllText($failbackFile, (ConvertTo-Json -InputObject $prep -Depth 5 -Compress), [System.Text.Encoding]::UTF8) }
+            catch { Write-Step "WARNING: could not write $($failbackFile): $($_.Exception.Message)" 'Yellow'; $failbackFile = $null }
         }
         if (Start-SecondaryLogonService) {
             $consoleFile = Join-Path $Config.LogsFolder ("console_{0}_{1}.txt" -f (Get-Date -Format 'yyyyMMddHHmmss'), $PID)
@@ -1392,15 +1598,24 @@ try {
     $mailCandidates = @()      # instances with a usable Database Mail profile (local ones first)
     if ($script:HandOffMail) { $mailCandidates = @($script:HandOffMail) }
 
-    # POST: fail the AGs back to the primaries recorded in this ticket's PRE, BEFORE the POST snapshot.
-    # (A generic admin RDP account already did its own AGs before this window started - see Invoke-AgFailback.)
-    if ($Phase -eq 'POST' -and $Config.FailbackAGs -and -not $script:RetryErrors) {
+    # results of the original (RDP) window: services it started, AGs it failed back
+    if ($Inner -and $FailbackFile -and (Test-Path -LiteralPath $FailbackFile)) {
+        try {
+            $prep = $Json.DeserializeObject([System.IO.File]::ReadAllText($FailbackFile))
+            $toObj = { param($list) @($list | Where-Object { $_ } | ForEach-Object { New-Object psobject -Property $_ }) }
+            if ($prep -is [System.Collections.IDictionary]) {
+                $script:FailbackResults = & $toObj $prep['failback']; $script:ServiceStartResults = & $toObj $prep['services']
+            }
+            else { $script:FailbackResults = & $toObj $prep }
+        }
+        catch { Write-Step "WARNING: could not read the results of the original window: $($_.Exception.Message)" 'Yellow' }
+    }
+
+    # POST: fail the AGs back to the primaries recorded in this ticket's PRE and restore the replica modes,
+    # BEFORE the POST snapshot. (A generic admin RDP account already did its own AGs before this window started.)
+    if ($Phase -eq 'POST' -and ($Config.FailbackAGs -or $Config.RestoreAgModes) -and -not $script:RetryErrors) {
         try {
             $prior = @($script:FailbackResults)
-            if ($Inner -and $FailbackFile -and (Test-Path -LiteralPath $FailbackFile)) {
-                try { $prior = @($Json.DeserializeObject([System.IO.File]::ReadAllText($FailbackFile)) | ForEach-Object { New-Object psobject -Property $_ }) }
-                catch { Write-Step "WARNING: could not read the failback results of the original window: $($_.Exception.Message)" 'Yellow' }
-            }
             $todo = @(Get-FailbackTodo $allTargets $prior)
             $new = @()
             # hidden window: your account. Visible window running the whole check: the keyed-in account if there
@@ -1706,7 +1921,9 @@ try {
         "<div>Ticket: <b>$(Enc $Ticket)</b> &nbsp;|&nbsp; Run by: $(Enc $me) &nbsp;|&nbsp; $(Get-Date -Format 'yyyy-MM-dd HH:mm') &nbsp;|&nbsp; Instances: $($summary.Count)</div>"
         '<h3>Summary</h3>'
         [string](ConvertTo-HtmlTable $summaryRows $summaryCols '' 'status')
-        $(if (@($script:FailbackResults).Count) { '<h3>AG failback to the PRE primaries (before the POST snapshot)</h3>' + [string](ConvertTo-HtmlTable $script:FailbackResults @('AG', 'PRE primary', 'Primary before', 'Result', 'Run as', 'PRE taken by', 'Detail') '' 'status') })
+        $(if (@($script:ServiceStartResults).Count) { '<h3>Services started (running at PRE, stopped before the POST check)</h3>' + [string](ConvertTo-HtmlTable $script:ServiceStartResults @('Service', 'Instance', 'Before', 'Result', 'Detail') '' 'status') })
+        $(if (@($script:FailbackResults | Where-Object { [string]$_.Action -ne 'Mode' }).Count) { '<h3>AG failback to the PRE primaries (before the POST snapshot)</h3>' + [string](ConvertTo-HtmlTable @($script:FailbackResults | Where-Object { [string]$_.Action -ne 'Mode' }) @('AG', 'PRE primary', 'Primary before', 'Result', 'Run as', 'PRE taken by', 'Detail') '' 'status') })
+        $(if (@($script:FailbackResults | Where-Object { [string]$_.Action -eq 'Mode' }).Count) { '<h3>AG replica modes set back to PRE (commit mode / failover mode)</h3>' + [string](ConvertTo-HtmlTable @($script:FailbackResults | Where-Object { [string]$_.Action -eq 'Mode' }) @('AG', 'Replica', 'PRE setting', 'Before', 'Result', 'Run as', 'Detail') '' 'status') })
     ) -join '')
     $footer = "<p style='color:#888;font-size:11px;margin-top:24px'>Invoke-PrePostCheck.ps1 $(Enc $ToolVersion) &nbsp;|&nbsp; HC_Snapshot.sql $(Enc $sqlVersion) &nbsp;|&nbsp; $(Enc $env:COMPUTERNAME) &nbsp;|&nbsp; settings: $(Enc $(if ($script:SettingsUsed) { 'settings.psd1' } else { 'built-in defaults' }))</p>"
     $combinedHtml = [string]$HtmlHead + $header + (($summary | ForEach-Object { $_.FullHtml }) -join "<hr style='margin:30px 0'>") + $footer + '</body></html>'

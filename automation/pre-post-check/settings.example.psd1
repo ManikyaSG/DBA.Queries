@@ -45,4 +45,10 @@
     FailbackSyncWaitMin    = 10                 # wait up to this long for the PRE primary to be SYNCHRONIZED
     FailbackResyncWaitMin  = 10                 # after the failover, wait up to this long for the AG to resynchronize
     SharedAdminAccounts    = @('admin.partner.db', 'partner.admin.db')   # generic (shared RDP) accounts: fail back only AGs whose PRE they captured
+    RestoreAgModes         = $true              # after the failback, set each replica's commit / failover mode back to PRE (FailbackDryRun applies)
+
+    # --- Start services in POST --------------------------------------------------------
+    StartServices          = $true              # start this VM's SQL / Agent / SSIS / SSRS / SSAS services that were running at PRE and are stopped
+    StartServicesDryRun    = $false             # $true = only show which services would be started
+    StartServicesWaitSec   = 120                # wait up to this long for each service to reach Running
 }
